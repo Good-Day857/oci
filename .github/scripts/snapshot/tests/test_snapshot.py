@@ -1,0 +1,581 @@
+"""Offline end-to-end tests for snapshot v3.
+
+Everything runs against a fake `gh` and local temporary directories.  The tests
+exercise the real CLI, archives, checksums, SQLite handling, staging and atomic
+swaps, so a regression in the transport fails here instead of in CI.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+SCRIPTS = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(SCRIPTS))
+
+from snapshot.manifest import Manifest, manifest_asset_name  # noqa: E402
+
+CLI = SCRIPTS / "snapshotctl.py"
+FAKE_GH = Path(__file__).resolve().parent / "fake_gh.py"
+
+
+def _run(cmd, *, cwd=None, env=None, check=True):
+    proc = subprocess.run(
+        [str(x) for x in cmd],
+        cwd=str(cwd) if cwd else None,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    if check and proc.returncode != 0:
+        raise AssertionError(
+            f"command failed rc={proc.returncode}: {cmd}\n"
+            f"stdout:\n{proc.stdout[-4000:]}\nstderr:\n{proc.stderr[-4000:]}"
+        )
+    return proc
+
+
+def _git(repo: Path, *args: str, check: bool = True):
+    return _run(["git", "-C", repo, *args], check=check)
+
+
+class SnapshotFlowTest(unittest.TestCase):
+    maxDiff = None
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="snap-test-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.home = self.tmp / "home"
+        self.sessions = self.tmp / "sessions"
+        self.targets = self.tmp / "targets"
+        self.state = self.tmp / "state"
+        self.fake_state = self.tmp / "fake-gh"
+        self.workspace = self.tmp / "workspace"
+        self.runner_temp = self.tmp / "runner"
+        self.bin = self.tmp / "bin"
+        for path in (
+            self.home,
+            self.sessions,
+            self.targets,
+            self.state,
+            self.fake_state,
+            self.workspace,
+            self.runner_temp,
+            self.bin,
+        ):
+            path.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(FAKE_GH, self.bin / "gh")
+        (self.bin / "gh").chmod(0o755)
+        self._make_home(self.home)
+        self._make_sessions()
+        self._make_targets()
+        self.env = os.environ.copy()
+        self.env.update(
+            {
+                "PATH": f"{self.bin}:{os.environ.get('PATH', '')}",
+                "HOME": str(self.home),
+                "SESSIONS_DIR": str(self.sessions),
+                "TARGETS_DIR": str(self.targets),
+                "SESSIONS_REPO": "fake/repo",
+                "FAKE_GH_STATE": str(self.fake_state),
+                "FAKE_GH_PRIVATE": "1",
+                "ENV_SNAPSHOT_ALLOW_PUBLIC": "1",
+                "SNAPSHOT_DISABLE_ENV_SYNC": "1",
+                "SNAPSHOT_STATE_DIR": str(self.state),
+                "RUNNER_TEMP": str(self.runner_temp),
+                "GITHUB_WORKSPACE": str(self.workspace),
+                "SPLIT_SIZE": "2k",
+                "SNAPSHOT_KEEP_GENERATIONS": "2",
+                "SNAPSHOT_PRUNE_GRACE_HOURS": "0",
+                "GITHUB_RUN_ID": "4242",
+                "GITHUB_RUN_ATTEMPT": "1",
+                "GITHUB_SHA": "deadbeef",
+                "GITHUB_REF_NAME": "main",
+            }
+        )
+
+    # ---------------------------------------------------------------- fixtures
+    def _make_home(self, home: Path) -> None:
+        (home / ".config/opencode/v2lib").mkdir(parents=True)
+        (home / ".config/opencode/v2lib/version.ts").write_text(
+            'export const BRIDGE_VERSION = "r100";\n'
+        )
+        (home / ".config/opencode/tg-bots.json").write_text('{"bots": []}\n')
+        (home / "notes.txt").write_text("state from the previous run\n")
+        db_dir = home / ".local/share/opencode"
+        db_dir.mkdir(parents=True)
+        conn = sqlite3.connect(str(db_dir / "opencode.db"))
+        conn.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, body BLOB)")
+        # Random bytes keep the archive above SPLIT_SIZE even after zstd.
+        conn.execute("INSERT INTO messages(body) VALUES (?)", (os.urandom(20000),))
+        conn.commit()
+        conn.close()
+
+    def _make_sessions(self) -> None:
+        for name in ("state", "tasks", "sessions"):
+            folder = self.sessions / name
+            folder.mkdir(parents=True)
+            (folder / "item.json").write_text(json.dumps({"name": name}) + "\n")
+        (self.sessions / "loop-state.md").write_text("loop state\n")
+        code = self.sessions / "opencode/config/v2lib"
+        code.mkdir(parents=True)
+        (code / "version.ts").write_text('export const BRIDGE_VERSION = "r100";\n')
+
+    def _git_repo(self, path: Path, *, remote: Path | None = None) -> str:
+        if remote is None:
+            _run(["git", "init", "-q", "-b", "main", path])
+        else:
+            _run(["git", "init", "-q", "--bare", remote])
+            _run(["git", "clone", "-q", str(remote), str(path)])
+        _git(path, "config", "user.email", "test@example.invalid")
+        _git(path, "config", "user.name", "snapshot test")
+        (path / "tracked.txt").write_text("hello\n")
+        (path / "big.txt").write_text("y" * 30000)
+        _git(path, "add", "-A")
+        _git(path, "commit", "-qm", "initial")
+        if remote is not None:
+            _git(path, "push", "-q", "-u", "origin", "HEAD")
+        return _git(path, "rev-parse", "HEAD").stdout.strip()
+
+    def _make_targets(self) -> None:
+        alpha = self.targets / "alpha"
+        self.alpha_commit = self._git_repo(alpha)
+        (alpha / "untracked.txt").write_text("alpha untracked\n")
+        beta_remote = self.tmp / "beta-origin.git"
+        beta = self.targets / "beta"
+        self.beta_commit = self._git_repo(beta, remote=beta_remote)
+        (beta / "untracked.txt").write_text("beta untracked\n")
+
+    # --------------------------------------------------------------- utilities
+    def run_cli(self, *args: str, extra_env: dict[str, str] | None = None):
+        env = dict(self.env)
+        if extra_env:
+            env.update(extra_env)
+        return _run([sys.executable, CLI, *args], cwd=self.tmp, env=env, check=False)
+
+    def assets(self) -> list[Path]:
+        return [
+            p
+            for p in (self.fake_state / "assets/fake__repo/env").glob("*")
+            if p.is_file()
+        ]
+
+    def manifests(self) -> list[dict]:
+        out = []
+        for path in self.assets():
+            if path.name.startswith("snapshot.") and path.name.endswith(".json"):
+                out.append(json.loads(path.read_text(encoding="utf-8")))
+        out.sort(key=lambda m: (m["created_at"], m["generation"]), reverse=True)
+        return out
+
+    def publish(self, *extra: str, extra_env: dict[str, str] | None = None):
+        proc = self.run_cli("save-workspace", extra_env=extra_env)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        proc = self.run_cli("snapshot", *extra, extra_env=extra_env)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        return proc
+
+    # ------------------------------------------------------------------- tests
+    def test_publish_and_restore(self) -> None:
+        proc = self.publish()
+        self.assertIn("published generation", proc.stdout + proc.stderr)
+        manifests = self.manifests()
+        self.assertEqual(len(manifests), 1, manifests)
+        manifest = manifests[0]
+        self.assertEqual(manifest["schema"], 3)
+        for section in ("env", "env_db", "targets", "records"):
+            self.assertIn(section, manifest)
+            self.assertGreaterEqual(len(manifest[section]["parts"]), 1, section)
+        # SPLIT_SIZE=2k must have produced multiple objects for the database,
+        # home, targets and records.
+        self.assertGreater(len(manifest["env_db"]["parts"]), 1)
+        self.assertGreater(len(manifest["targets"]["parts"]), 1)
+
+        # Restore into a pristine HOME and a pristine TARGETS_DIR.
+        restored_home = self.tmp / "restored-home"
+        restored_targets = self.tmp / "restored-targets"
+        restored_home.mkdir()
+        restored_targets.mkdir()
+        restore_env = dict(self.env)
+        restore_env["HOME"] = str(restored_home)
+        restore_env["TARGETS_DIR"] = str(restored_targets)
+        proc = _run([sys.executable, CLI, "restore-env"], cwd=self.tmp, env=restore_env, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(
+            (restored_home / "notes.txt").read_text(), "state from the previous run\n"
+        )
+        self.assertTrue((restored_home / ".config/opencode/v2lib/version.ts").is_file())
+        db = restored_home / ".local/share/opencode/opencode.db"
+        self.assertTrue(db.is_file())
+        conn = sqlite3.connect(str(db))
+        try:
+            self.assertEqual(conn.execute("SELECT length(body) FROM messages").fetchone()[0], 20000)
+            self.assertEqual(conn.execute("PRAGMA quick_check").fetchone()[0], "ok")
+        finally:
+            conn.close()
+        self.assertFalse(Path(str(db) + "-wal").exists())
+
+        proc = _run([sys.executable, CLI, "restore-targets"], cwd=self.tmp, env=restore_env, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        alpha = restored_targets / "alpha"
+        beta = restored_targets / "beta"
+        self.assertEqual((alpha / "untracked.txt").read_text(), "alpha untracked\n")
+        self.assertEqual(_git(alpha, "rev-parse", "HEAD").stdout.strip(), self.alpha_commit)
+        self.assertTrue((alpha / ".git").is_dir())
+        self.assertEqual((beta / "untracked.txt").read_text(), "beta untracked\n")
+        self.assertTrue((beta / ".git").is_dir())
+        self.assertEqual(_git(beta, "rev-parse", "HEAD").stdout.strip(), self.beta_commit)
+        restored_index = json.loads(
+            (self.sessions / "workspace-snapshots/index.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual({e["dir"] for e in restored_index["snapshots"]}, {"alpha", "beta"})
+
+    def test_second_generation_carries_env_and_unchanged_targets(self) -> None:
+        self.publish()
+        first = self.manifests()[0]
+        before = {p.name for p in self.assets()}
+        self.publish(extra_env={"SNAPSHOT_ENV_FULL_CAPTURE": "never"})
+        manifests = self.manifests()
+        self.assertEqual(len(manifests), 2, manifests)
+        newest = manifests[0]
+        self.assertEqual(newest["env"]["state"], "carried")
+        self.assertEqual(newest["env_db"]["state"], "carried")
+        self.assertEqual(newest["targets"]["state"], "carried")
+        self.assertEqual(newest["records"]["state"], "packed")
+        self.assertEqual(
+            [p["name"] for p in newest["env"]["parts"]],
+            [p["name"] for p in first["env"]["parts"]],
+        )
+        added = {p.name for p in self.assets()} - before
+        # Only the new records object(s) and the new manifest are uploaded.
+        self.assertTrue(all(name.startswith("g") and ".records." in name for name in added if not name.startswith("snapshot.")), added)
+        self.assertTrue(any(name.startswith("snapshot.") for name in added), added)
+        self.assertFalse(any(".env." in name or ".targets." in name for name in added), added)
+
+    def test_third_generation_carries_the_original_generation(self) -> None:
+        self.publish()
+        first = self.manifests()[0]
+        self.publish(extra_env={"SNAPSHOT_ENV_FULL_CAPTURE": "never"})
+        self.publish(extra_env={"SNAPSHOT_ENV_FULL_CAPTURE": "never"})
+        newest = self.manifests()[0]
+        # Carried-of-carried must keep pointing at the generation that actually
+        # owns the objects, not the immediately preceding manifest.
+        self.assertEqual(newest["env"]["carried_from"], first["generation"])
+        self.assertEqual(newest["env_db"]["carried_from"], first["generation"])
+        for part in newest["env"]["parts"]:
+            self.assertTrue(part["name"].startswith(f"g{first['generation']}.env."), part)
+
+    def test_manifest_last_upload_keeps_previous_generation_authoritative(self) -> None:
+        self.publish()
+        self.publish(extra_env={"SNAPSHOT_ENV_FULL_CAPTURE": "never"})
+        committed = {m["generation"] for m in self.manifests()}
+        # Fail every manifest upload but let all object uploads succeed.  The
+        # generation must stay undiscoverable and the probe must fail.
+        proc = self.run_cli(
+            "snapshot",
+            extra_env={
+                "SNAPSHOT_ENV_FULL_CAPTURE": "never",
+                "FAKE_GH_FAIL_UPLOAD": "snapshot.*.json",
+            },
+        )
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("previous generation remains authoritative", proc.stdout + proc.stderr)
+        self.assertEqual({m["generation"] for m in self.manifests()}, committed)
+        # The previous committed generation still restores end to end.
+        restored_home = self.tmp / "after-torn-upload"
+        restored_home.mkdir()
+        env = dict(self.env)
+        env["HOME"] = str(restored_home)
+        proc = _run([sys.executable, CLI, "restore-env"], cwd=self.tmp, env=env, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(
+            (restored_home / "notes.txt").read_text(), "state from the previous run\n"
+        )
+
+    def test_manifest_validator_accepts_branch_status_and_rejects_mixed_parts(self) -> None:
+        base = {
+            "schema": 3,
+            "generation": "20260101T000000Z-r1-a1-abcdef",
+            "created_at": "2026-01-01T00:00:00Z",
+        }
+        branch = dict(base, env={"state": "branch"})
+        manifest = Manifest.from_dict(branch)
+        self.assertEqual(manifest.env.state, "branch")
+        self.assertEqual(manifest.env.format, "")
+        self.assertFalse(manifest.have_complete_env())
+
+        mixed = json.loads(json.dumps(base))
+        mixed["targets"] = {
+            "state": "packed",
+            "format": "tar.zst",
+            "bytes": 1,
+            "parts": [
+                {
+                    "name": "g20260101T000000Z-r9-a1-ffffff.targets.000.zst",
+                    "bytes": 1,
+                    "sha256": "0" * 64,
+                }
+            ],
+        }
+        with self.assertRaises(Exception):
+            Manifest.from_dict(mixed)
+
+        mixed = json.loads(json.dumps(base))
+        mixed["records"] = {
+            "state": "packed",
+            "format": "tar.zst",
+            "bytes": 1,
+            "parts": [
+                {
+                    "name": "g20260101T000000Z-r1-a1-abcdef.targets.000.zst",
+                    "bytes": 1,
+                    "sha256": "0" * 64,
+                }
+            ],
+        }
+        with self.assertRaises(Exception):
+            Manifest.from_dict(mixed)
+
+        bad_meta = json.loads(json.dumps(base))
+        bad_meta["sources"] = ["not", "an", "object"]
+        with self.assertRaises(Exception):
+            Manifest.from_dict(bad_meta)
+
+    def test_tampered_object_is_rejected_and_restore_fails_closed(self) -> None:
+        self.publish()
+        manifest = self.manifests()[0]
+        name = manifest["env"]["parts"][0]["name"]
+        target = self.fake_state / "assets/fake__repo/env" / name
+        with open(target, "ab") as fh:
+            fh.write(b"tamper")
+        proc = self.run_cli("verify", manifest["generation"])
+        self.assertNotEqual(proc.returncode, 0)
+        restored_home = self.tmp / "tampered-restore"
+        restored_home.mkdir()
+        env = dict(self.env)
+        env["HOME"] = str(restored_home)
+        proc = _run([sys.executable, CLI, "restore-env"], cwd=self.tmp, env=env, check=False)
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("failed", (proc.stdout + proc.stderr).lower())
+
+    def test_manifest_validator_rejects_unsafe_or_inconsistent_data(self) -> None:
+        good = {
+            "schema": 3,
+            "generation": "20260101T000000Z-r1-a1-abcdef",
+            "created_at": "2026-01-01T00:00:00Z",
+            "env": {
+                "state": "packed",
+                "format": "tar.zst",
+                "bytes": 3,
+                "parts": [
+                    {
+                        "name": "g20260101T000000Z-r1-a1-abcdef.env.000.zst",
+                        "bytes": 3,
+                        "sha256": "0" * 64,
+                    }
+                ],
+            },
+            "env_db": {
+                "state": "packed",
+                "format": "zstd",
+                "bytes": 3,
+                "parts": [
+                    {
+                        "name": "g20260101T000000Z-r1-a1-abcdef.env_db.000.zst",
+                        "bytes": 3,
+                        "sha256": "0" * 64,
+                    }
+                ],
+            },
+        }
+        self.assertEqual(Manifest.from_dict(good).generation, good["generation"])
+        bad = json.loads(json.dumps(good))
+        bad["schema"] = 2
+        with self.assertRaises(Exception):
+            Manifest.from_dict(bad)
+        bad = json.loads(json.dumps(good))
+        bad["env"]["parts"][0]["name"] = "../escape"
+        with self.assertRaises(Exception):
+            Manifest.from_dict(bad)
+        bad = json.loads(json.dumps(good))
+        bad["env"]["bytes"] = 4
+        with self.assertRaises(Exception):
+            Manifest.from_dict(bad)
+        bad = json.loads(json.dumps(good))
+        del bad["env_db"]
+        with self.assertRaises(Exception):
+            Manifest.from_dict(bad)
+
+
+class LegacyCompatibilityTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="snap-legacy-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.home = self.tmp / "home"
+        self.sessions = self.tmp / "sessions"
+        self.targets = self.tmp / "targets"
+        self.state = self.tmp / "state"
+        self.fake_state = self.tmp / "fake-gh"
+        self.workspace = self.tmp / "workspace"
+        self.bin = self.tmp / "bin"
+        for path in (self.home, self.sessions, self.targets, self.state, self.workspace, self.bin):
+            path.mkdir(parents=True, exist_ok=True)
+        self.fake_state.mkdir()
+        shutil.copy2(FAKE_GH, self.bin / "gh")
+        (self.bin / "gh").chmod(0o755)
+        self.env = os.environ.copy()
+        self.env.update(
+            {
+                "PATH": f"{self.bin}:{os.environ.get('PATH', '')}",
+                "HOME": str(self.home),
+                "SESSIONS_DIR": str(self.sessions),
+                "TARGETS_DIR": str(self.targets),
+                "SESSIONS_REPO": "fake/repo",
+                "FAKE_GH_STATE": str(self.fake_state),
+                "FAKE_GH_PRIVATE": "1",
+                "ENV_SNAPSHOT_ALLOW_PUBLIC": "1",
+                "SNAPSHOT_DISABLE_ENV_SYNC": "1",
+                "SNAPSHOT_STATE_DIR": str(self.state),
+                "RUNNER_TEMP": str(self.tmp / "runner"),
+                "GITHUB_WORKSPACE": str(self.workspace),
+            }
+        )
+        (self.sessions / "opencode/config/v2lib").mkdir(parents=True)
+        (self.sessions / "opencode/config/v2lib/version.ts").write_text(
+            'export const BRIDGE_VERSION = "r100";\n'
+        )
+
+    def _release_dir(self) -> Path:
+        path = self.fake_state / "assets/fake__repo/env"
+        path.mkdir(parents=True, exist_ok=True)
+        (self.fake_state / "registry.json").write_text(
+            json.dumps({"next_id": 2, "releases": {"fake/repo/env": 1}}) + "\n"
+        )
+        return path
+
+    def _add_section(self, release: Path, name: str, payload: Path, volumes: int) -> dict:
+        parts = []
+        for index in range(volumes):
+            part = release / f"{name}.{index:02d}"
+            start = payload.stat().st_size * index // volumes
+            end = payload.stat().st_size * (index + 1) // volumes
+            with open(payload, "rb") as src, open(part, "wb") as dst:
+                src.seek(start)
+                dst.write(src.read(end - start))
+            parts.append(part)
+        import hashlib
+
+        digest = hashlib.sha256(b"".join(p.read_bytes() for p in parts)).hexdigest()
+        return {
+            "volumes": volumes,
+            "bytes": sum(p.stat().st_size for p in parts),
+            "sha256": digest,
+        }
+
+    def test_legacy_env_and_targets_restore(self) -> None:
+        # Build a legacy whole-$HOME archive (gzip, multiple volumes).
+        home_src = self.tmp / "legacy-home"
+        (home_src / ".config/opencode").mkdir(parents=True)
+        (home_src / ".config/opencode/legacy.txt").write_text("legacy env\n")
+        (home_src / ".config/opencode/v2lib").mkdir()
+        (home_src / ".config/opencode/v2lib/version.ts").write_text(
+            'export const BRIDGE_VERSION = "r100";\n'
+        )
+        (home_src / ".local/share/opencode").mkdir(parents=True)
+        conn = sqlite3.connect(str(home_src / ".local/share/opencode/opencode.db"))
+        conn.execute("CREATE TABLE t (x TEXT)")
+        conn.execute("INSERT INTO t VALUES ('legacy')")
+        conn.commit()
+        conn.close()
+        env_tar = self.tmp / "env.tar.gz"
+        _run(["tar", "-czf", env_tar, "-C", home_src, "."])
+
+        # Legacy target package: index + one real git workspace.
+        target_src = self.tmp / "legacy-target-root"
+        target = target_src / "legacy-alpha"
+        target.mkdir(parents=True)
+        _run(["git", "init", "-q", "-b", "main", target])
+        _git(target, "config", "user.email", "t@t")
+        _git(target, "config", "user.name", "t")
+        (target / "file.txt").write_text("legacy target\n")
+        _git(target, "add", "-A")
+        _git(target, "commit", "-qm", "legacy")
+        # Compute the old index fingerprint with the historical shell formula.
+        old_fp = _run(
+            [
+                "bash",
+                "-c",
+                'printf "head=%s\\nbranch=%s\\nworktree=%s\\n" '
+                '"$(git rev-parse HEAD)" "$(git symbolic-ref --short HEAD)" '
+                '"$(cd "$1" && find . -name .git -prune -o -type f -print0 2>/dev/null | '
+                'sort -z | xargs -0 -r sha256sum 2>/dev/null | sha256sum | cut -d" " -f1)" '
+                "| sha256sum | cut -d' ' -f1",
+                "_",
+                str(target),
+            ],
+            check=True,
+        ).stdout.strip()
+        index_dir = target_src / "workspace-snapshots"
+        index_dir.mkdir()
+        (index_dir / "index.json").write_text(
+            json.dumps(
+                {
+                    "version": 2,
+                    "snapshots": [
+                        {
+                            "dir": "legacy-alpha",
+                            "mode": "dirtar",
+                            "fp": old_fp,
+                            "branch": "main",
+                            "commit": _git(target, "rev-parse", "HEAD").stdout.strip(),
+                            "repo": "",
+                            "bundle": "",
+                            "nested": [],
+                        }
+                    ],
+                }
+            )
+            + "\n"
+        )
+        targets_tar = self.tmp / "targets.tar.gz"
+        _run(["tar", "-czf", targets_tar, "-C", target_src, "."])
+
+        release = self._release_dir()
+        meta = {
+            "version": 2,
+            "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "env": self._add_section(release, "env.tar.gz", env_tar, 2),
+            "targets": self._add_section(release, "targets.tar.gz", targets_tar, 2),
+        }
+        (release / "meta.json").write_text(json.dumps(meta) + "\n")
+
+        proc = _run([sys.executable, CLI, "restore-env"], cwd=self.tmp, env=self.env, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(
+            (self.home / ".config/opencode/legacy.txt").read_text(), "legacy env\n"
+        )
+        conn = sqlite3.connect(str(self.home / ".local/share/opencode/opencode.db"))
+        try:
+            self.assertEqual(conn.execute("SELECT x FROM t").fetchone()[0], "legacy")
+        finally:
+            conn.close()
+
+        proc = _run([sys.executable, CLI, "restore-targets"], cwd=self.tmp, env=self.env, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        restored = self.targets / "legacy-alpha"
+        self.assertEqual((restored / "file.txt").read_text(), "legacy target\n")
+        self.assertTrue((restored / ".git").is_dir())
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

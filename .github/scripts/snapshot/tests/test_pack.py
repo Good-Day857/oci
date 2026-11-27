@@ -1,0 +1,257 @@
+"""Transport-level tests: SQLite replacement and archive error reporting.
+
+These are the failure modes that are hard to reproduce in CI once a generation
+is live, so they are pinned here against the real filesystem:
+
+  * a same-size/same-second database must still be replaced (the rsync quick
+    check used to skip it and silently keep the old session store);
+  * a stale ``-wal``/``-shm`` pair must never be replayed against a new DB;
+  * an install interrupted before or after rename(2) must be recoverable;
+  * a corrupt archive must report tar's own diagnostic.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+SCRIPTS = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(SCRIPTS))
+
+from snapshot.pack import (  # noqa: E402
+    _install_journal,
+    extract_tar,
+    install_sqlite_file,
+    recover_sqlite_install,
+)
+from snapshot.util import SnapshotError, remove_tree, sha256_file  # noqa: E402
+
+
+def _db(path: Path, table: str, value: str, *, padding: int = 0) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path))
+    try:
+        conn.execute(f"CREATE TABLE {table} (x TEXT)")
+        conn.execute(f"INSERT INTO {table} VALUES (?)", (value + "x" * padding,))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _value(path: Path, table: str) -> str:
+    conn = sqlite3.connect(str(path))
+    try:
+        return str(conn.execute(f"SELECT x FROM {table}").fetchone()[0])
+    finally:
+        conn.close()
+
+
+class SqliteInstallTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="snap-pack-"))
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, True))
+        self.dest = self.tmp / "live/opencode.db"
+        self.dest.parent.mkdir(parents=True)
+
+    def test_same_size_and_mtime_is_replaced_and_sidecars_removed(self) -> None:
+        _db(self.dest, "old_messages", "old")
+        for suffix in ("-wal", "-shm"):
+            Path(str(self.dest) + suffix).write_bytes(b"stale")
+        src = self.tmp / "new.db"
+        _db(src, "new_messages", "new")
+        # Make the two files indistinguishable to rsync's quick check.
+        stat = self.dest.stat()
+        os.utime(src, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        self.assertEqual(src.stat().st_size, self.dest.stat().st_size)
+
+        install_sqlite_file(src, self.dest)
+
+        self.assertEqual(_value(self.dest, "new_messages"), "new")
+        for suffix in ("-wal", "-shm"):
+            self.assertFalse(Path(str(self.dest) + suffix).exists(), suffix)
+        leftovers = [p.name for p in self.dest.parent.iterdir() if p.name != self.dest.name]
+        self.assertFalse(leftovers, leftovers)
+
+    def test_interrupt_after_rename_keeps_new_database_without_old_sidecars(self) -> None:
+        # The window between rename(2) and `installed = True` is tiny but real:
+        # a SIGINT/SIGTERM there must not restore the old WAL/SHM over the new
+        # database.  The live hash proves the new generation committed.
+        _db(self.dest, "old_messages", "old")
+        for suffix in ("-wal", "-shm"):
+            Path(str(self.dest) + suffix).write_bytes(b"stale")
+        src = self.tmp / "new.db"
+        _db(src, "new_messages", "new")
+        real_replace = os.replace
+
+        def flaky_replace(source, target):
+            real_replace(source, target)
+            if Path(target) == self.dest and ".incoming-" in Path(source).name:
+                raise KeyboardInterrupt()
+
+        with mock.patch("snapshot.pack.os.replace", side_effect=flaky_replace):
+            with self.assertRaises(KeyboardInterrupt):
+                install_sqlite_file(src, self.dest)
+
+        self.assertEqual(_value(self.dest, "new_messages"), "new")
+        for suffix in ("-wal", "-shm"):
+            self.assertFalse(Path(str(self.dest) + suffix).exists(), suffix)
+        leftovers = [p.name for p in self.dest.parent.iterdir() if p.name != self.dest.name]
+        self.assertFalse(leftovers, leftovers)
+
+    def test_corrupt_source_never_replaces_the_live_database(self) -> None:
+        _db(self.dest, "old_messages", "old")
+        src = self.tmp / "corrupt.db"
+        src.write_bytes(b"not a sqlite database")
+        with self.assertRaises(SnapshotError):
+            install_sqlite_file(src, self.dest)
+        self.assertEqual(_value(self.dest, "old_messages"), "old")
+
+    def test_recovery_before_rename_restores_old_database_and_sidecars(self) -> None:
+        _db(self.dest, "old_messages", "old")
+        wal = Path(str(self.dest) + "-wal")
+        shm = Path(str(self.dest) + "-shm")
+        wal.write_bytes(b"old wal")
+        shm.write_bytes(b"old shm")
+        token = "crash-before"
+        backup = self.dest.parent / f"{self.dest.name}.snapshot-backup-{token}"
+        os.link(self.dest, backup)
+        sidecars = []
+        for original in (wal, shm):
+            saved = original.with_name(original.name + f".snapshot-backup-{token}")
+            os.replace(original, saved)
+            sidecars.append((original, saved))
+        journal = _install_journal(self.dest)
+        journal.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "dest": str(self.dest),
+                    "incoming": str(self.dest.parent / f".{self.dest.name}.incoming-missing"),
+                    "incoming_sha256": "0" * 64,
+                    "main_backup": str(backup),
+                    "sidecars": [
+                        {"original": str(o), "backup": str(b)} for o, b in sidecars
+                    ],
+                    "installed": False,
+                }
+            )
+        )
+
+        recover_sqlite_install(self.dest)
+
+        # Check the sidecars *before* opening the database: SQLite itself may
+        # checkpoint and remove a recovered -wal on the first connection.
+        self.assertEqual(wal.read_bytes(), b"old wal")
+        self.assertEqual(shm.read_bytes(), b"old shm")
+        self.assertEqual(_value(self.dest, "old_messages"), "old")
+        self.assertFalse(journal.exists())
+        self.assertFalse(backup.exists())
+
+    def test_recovery_after_rename_keeps_new_database_without_old_sidecars(self) -> None:
+        old = self.tmp / "old.db"
+        _db(old, "old_messages", "old")
+        new = self.tmp / "new.db"
+        _db(new, "new_messages", "new")
+        os.replace(new, self.dest)
+        wal = Path(str(self.dest) + "-wal")
+        shm = Path(str(self.dest) + "-shm")
+        token = "crash-after"
+        backup = self.dest.parent / f"{self.dest.name}.snapshot-backup-{token}"
+        os.link(old, backup)
+        sidecars = []
+        for original, data in ((wal, b"old wal"), (shm, b"old shm")):
+            saved = original.with_name(original.name + f".snapshot-backup-{token}")
+            saved.write_bytes(data)
+            sidecars.append((original, saved))
+        journal = _install_journal(self.dest)
+        journal.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "dest": str(self.dest),
+                    "incoming": str(self.dest.parent / f".{self.dest.name}.incoming-missing"),
+                    "incoming_sha256": sha256_file(self.dest),
+                    "main_backup": str(backup),
+                    "sidecars": [
+                        {"original": str(o), "backup": str(b)} for o, b in sidecars
+                    ],
+                    "installed": False,
+                }
+            )
+        )
+
+        recover_sqlite_install(self.dest)
+
+        self.assertEqual(_value(self.dest, "new_messages"), "new")
+        # Restoring the old WAL would corrupt the new database.
+        self.assertFalse(wal.exists())
+        self.assertFalse(shm.exists())
+        self.assertFalse(journal.exists())
+        self.assertFalse(backup.exists())
+
+    def test_invalid_journal_never_touches_paths_outside_the_destination(self) -> None:
+        _db(self.dest, "old_messages", "old")
+        victim = self.tmp / "victim"
+        victim.mkdir()
+        (victim / "keep.txt").write_text("keep me\n")
+        journal = _install_journal(self.dest)
+        journal.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "dest": str(self.dest),
+                    "incoming": str(victim),
+                    "incoming_sha256": "0" * 64,
+                    "main_backup": str(victim),
+                    "sidecars": [
+                        {
+                            "original": str(victim / "keep.txt"),
+                            "backup": str(victim / "keep.txt"),
+                        }
+                    ],
+                    "installed": False,
+                }
+            )
+        )
+
+        recover_sqlite_install(self.dest)
+
+        self.assertTrue((victim / "keep.txt").is_file())
+        self.assertEqual(_value(self.dest, "old_messages"), "old")
+        # The invalid journal is left for an operator to inspect rather than
+        # being used to delete arbitrary files.
+        self.assertTrue(journal.exists())
+
+    def test_remove_tree_refuses_dot_and_parent(self) -> None:
+        with self.assertRaises(SnapshotError):
+            remove_tree(".")
+        with self.assertRaises(SnapshotError):
+            remove_tree("..")
+        with self.assertRaises(SnapshotError):
+            remove_tree("")
+
+
+class ArchiveErrorTest(unittest.TestCase):
+    def test_corrupt_archive_reports_tar_stderr(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="snap-tar-"))
+        self.addCleanup(lambda: __import__("shutil").rmtree(tmp, True))
+        archive = tmp / "bad.tar"
+        archive.write_bytes(b"this is definitely not a tar archive\n" * 64)
+        out = tmp / "out"
+        with self.assertRaises(SnapshotError) as caught:
+            extract_tar([archive], out, "tar")
+        message = str(caught.exception)
+        self.assertRegex(message, r"failed rc=[1-9][0-9]*")
+        # GNU tar's own diagnostic must survive, not just "failed to extract".
+        self.assertIn("tar archive", message.lower())
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

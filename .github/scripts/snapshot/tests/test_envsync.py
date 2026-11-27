@@ -1,0 +1,284 @@
+"""Offline tests for the env-sync source adapter.
+
+These cover the paths that used to be inline shell in restore-env.sh: applying
+a payload, protecting local credentials, clearing stale SQLite sidecars, token
+rescue and the hardlinked seed cache.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+SCRIPTS = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(SCRIPTS))
+
+from snapshot import envsync  # noqa: E402
+from snapshot.config import Config  # noqa: E402
+from snapshot.envsync import BranchInfo, apply, probe, seed_after_apply, token_overlay  # noqa: E402
+from snapshot.util import SnapshotError  # noqa: E402
+
+
+def _run(cmd, *, cwd=None, check=True):
+    return subprocess.run(
+        [str(x) for x in cmd],
+        cwd=str(cwd) if cwd else None,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=check,
+    )
+
+
+def _git(repo: Path, *args: str, check: bool = True):
+    return _run(["git", "-C", repo, *args], check=check)
+
+
+class EnvSyncTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="snap-envsync-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.home = self.tmp / "home"
+        self.sessions = self.tmp / "sessions"
+        self.targets = self.tmp / "targets"
+        self.state = self.tmp / "state"
+        for path in (self.home, self.sessions, self.targets, self.state):
+            path.mkdir(parents=True, exist_ok=True)
+        self.env = {
+            "HOME": str(self.home),
+            "SESSIONS_DIR": str(self.sessions),
+            "TARGETS_DIR": str(self.targets),
+            "SNAPSHOT_STATE_DIR": str(self.state),
+            "ENV_SNAPSHOT_ALLOW_PUBLIC": "1",
+            "SESSIONS_REPO": "fake/repo",
+            "SNAPSHOT_DISABLE_ENV_SYNC": "1",
+        }
+        with mock.patch.dict(os.environ, self.env, clear=False):
+            self.cfg = Config.from_env()
+
+    # ---------------------------------------------------------------- fixtures
+    def _db(self, path: Path, table: str, value: str) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(path))
+        try:
+            conn.execute(f"CREATE TABLE {table} (x TEXT)")
+            conn.execute(f"INSERT INTO {table} VALUES (?)", (value,))
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _branch(self, *, epoch: int | None = None, db_format: str = "raw") -> Path:
+        branch = self.tmp / "branch"
+        payload = branch / "payload"
+        (payload / ".config/opencode/v2lib").mkdir(parents=True)
+        (payload / ".config/opencode/v2lib/version.ts").write_text(
+            'export const BRIDGE_VERSION = "r100";\n'
+        )
+        (payload / ".config/opencode/notes.json").write_text('{"fresh": true}\n')
+        db = payload / ".local/share/opencode/opencode.db"
+        self._db(db, "fresh_messages", "from-branch")
+        manifest = {
+            "schema": 1,
+            "epoch": int(epoch if epoch is not None else time.time()),
+            "db_format": db_format,
+            "db_bytes": db.stat().st_size,
+        }
+        (branch / "env-sync.json").write_text(json.dumps(manifest) + "\n")
+        return branch
+
+    # ------------------------------------------------------------------ tests
+    def test_apply_restores_state_and_protects_local_credentials(self) -> None:
+        branch = self._branch()
+        live_db = self.home / ".local/share/opencode/opencode.db"
+        self._db(live_db, "old_messages", "from-live")
+        (live_db.parent / "opencode.db-wal").write_bytes(b"stale wal")
+        (live_db.parent / "opencode.db-shm").write_bytes(b"stale shm")
+        protected = {
+            ".ssh/id_ed25519": "live ssh key\n",
+            ".config/gh/hosts.yml": "live gh auth\n",
+            ".gitconfig": "live gitconfig\n",
+            ".git-credentials": "live credentials\n",
+            "work/live.txt": "live worktree\n",
+        }
+        for rel, text in protected.items():
+            path = self.home / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        # The branch tries to replace each protected path; none may win.
+        for rel in protected:
+            path = branch / "payload" / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("branch value that must not be applied\n")
+
+        info = apply(self.cfg, branch, BranchInfo(available=True, commit="a" * 40))
+        self.assertTrue(info.available)
+        self.assertEqual(
+            (self.home / ".config/opencode/v2lib/version.ts").read_text(),
+            'export const BRIDGE_VERSION = "r100";\n',
+        )
+        conn = sqlite3.connect(str(live_db))
+        try:
+            self.assertEqual(
+                conn.execute("SELECT x FROM fresh_messages").fetchone()[0], "from-branch"
+            )
+        finally:
+            conn.close()
+        self.assertFalse(Path(str(live_db) + "-wal").exists())
+        self.assertFalse(Path(str(live_db) + "-shm").exists())
+        for rel, text in protected.items():
+            self.assertEqual((self.home / rel).read_text(), text, rel)
+
+    def test_apply_refuses_a_stale_manifest_epoch(self) -> None:
+        branch = self._branch(epoch=int(time.time()) - 3 * 86400)
+        with self.assertRaises(SnapshotError):
+            apply(self.cfg, branch, BranchInfo(available=True, commit="b" * 40))
+
+    def test_chunked_db_is_reconstructed_and_verified(self) -> None:
+        branch = self._branch()
+        payload_db = branch / "payload/.local/share/opencode/opencode.db"
+        raw = payload_db.read_bytes()
+        payload_db.unlink()
+        chunks = []
+        for index in range(3):
+            chunk = payload_db.with_name(f"opencode.db.{index:02d}.part")
+            chunk.write_bytes(raw[index::3])
+            chunks.append(chunk)
+        data = b"".join(chunk.read_bytes() for chunk in chunks)
+        # The test split above is interleaved, not contiguous.  Rewrite with
+        # real consecutive chunks so concatenation reproduces the database.
+        for chunk in chunks:
+            chunk.unlink()
+        size = max(1, len(raw) // 3)
+        slices = [raw[:size], raw[size : 2 * size], raw[2 * size :]]
+        for index, block in enumerate(slices):
+            (payload_db.with_name(f"opencode.db.{index:02d}.part")).write_bytes(block)
+        manifest = json.loads((branch / "env-sync.json").read_text())
+        manifest["db_format"] = "chunks"
+        manifest["db_bytes"] = len(raw)
+        (branch / "env-sync.json").write_text(json.dumps(manifest) + "\n")
+
+        apply(self.cfg, branch, BranchInfo(available=True, commit="c" * 40))
+        live = self.home / ".local/share/opencode/opencode.db"
+        conn = sqlite3.connect(str(live))
+        try:
+            self.assertEqual(conn.execute("SELECT x FROM fresh_messages").fetchone()[0], "from-branch")
+        finally:
+            conn.close()
+        self.assertFalse(list(live.parent.glob("opencode.db.[0-9][0-9].part")))
+
+    def test_token_overlay_fills_gaps_without_overwriting(self) -> None:
+        branch = self._branch()
+        payload = branch / "payload"
+        (payload / ".opencode").mkdir(parents=True)
+        (payload / ".opencode/tg.env").write_text("TG_BOT_TOKEN=branch-primary\n")
+        (payload / ".config/opencode/tg-bot3.env").write_text("TG_BOT_TOKEN=branch-bot3\n")
+        (payload / ".config/opencode/tg-random.env").write_text("TG_BOT_TOKEN=ignored\n")
+        primary = self.home / ".opencode/tg.env"
+        primary.parent.mkdir(parents=True, exist_ok=True)
+        primary.write_text("TG_BOT_TOKEN=live-primary\n")
+        added = token_overlay(self.cfg, branch)
+        self.assertEqual(added, 1)
+        self.assertEqual(primary.read_text(), "TG_BOT_TOKEN=live-primary\n")
+        bot3 = self.home / ".config/opencode/tg-bot3.env"
+        self.assertEqual(bot3.read_text(), "TG_BOT_TOKEN=branch-bot3\n")
+        self.assertEqual(stat.S_IMODE(bot3.stat().st_mode), 0o600)
+        self.assertFalse((self.home / ".config/opencode/tg-random.env").exists())
+
+    def test_seed_after_apply_moves_git_and_manifest(self) -> None:
+        branch = self._branch()
+        (branch / ".git/objects").mkdir(parents=True)
+        (branch / ".git/HEAD").write_text("ref: refs/heads/env-sync\n")
+        with mock.patch.dict(os.environ, dict(self.env, ENV_SYNC_SEED_DIR=str(self.tmp / "seed")), clear=False):
+            cfg = Config.from_env()
+        seed_after_apply(cfg, branch)
+        self.assertFalse((branch / ".git").exists())
+        self.assertTrue((self.tmp / "seed/.git/HEAD").is_file())
+        self.assertTrue((self.tmp / "seed/env-sync.json").is_file())
+
+    def test_prepare_uses_a_hardlinked_seed(self) -> None:
+        origin = self.tmp / "origin.git"
+        _run(["git", "init", "-q", "--bare", "-b", "env-sync", origin])
+        work = self.tmp / "work"
+        _run(["git", "init", "-q", "-b", "env-sync", work])
+        _git(work, "config", "user.email", "t@example.invalid")
+        _git(work, "config", "user.name", "t")
+        (work / "payload/.config/opencode").mkdir(parents=True)
+        (work / "payload/.config/opencode/app.json").write_text("{}\n")
+        (work / "env-sync.json").write_text('{"epoch": 1}\n')
+        _git(work, "add", "-A")
+        _git(work, "commit", "-qm", "seed")
+        _git(work, "remote", "add", "origin", str(origin))
+        _git(work, "push", "-q", "-u", "origin", "env-sync")
+        seed = self.tmp / "seed"
+        _run(["git", "clone", "-q", "-b", "env-sync", origin, seed])
+        # Simulate the historical quarantine that the bridge used to commit.
+        (seed / ".git.invalid-old").mkdir()
+        (seed / ".git.invalid-old/junk").write_bytes(b"x")
+
+        with mock.patch.dict(
+            os.environ,
+            dict(
+                self.env,
+                ENV_SYNC_SEED_DIR=str(seed),
+                ENV_SYNC_ORIGIN=str(origin),
+            ),
+            clear=False,
+        ):
+            cfg = Config.from_env()
+        info = BranchInfo(available=True, epoch=int(time.time()), commit="d" * 40)
+        with mock.patch.object(envsync, "probe", return_value=info):
+            dest, got = envsync.prepare(cfg)
+        self.assertEqual(got.commit, info.commit)
+        payload = dest / "payload/.config/opencode/app.json"
+        self.assertTrue(payload.is_file())
+        self.assertEqual(payload.stat().st_ino, (seed / "payload/.config/opencode/app.json").stat().st_ino)
+        # The stale quarantine inside the worktree must be gone.
+        self.assertFalse((seed / ".git.invalid-old").exists())
+        # Cleanup must not touch the seed itself.
+        shutil.rmtree(dest, ignore_errors=True)
+        self.assertTrue((seed / "payload/.config/opencode/app.json").is_file())
+
+    def test_corrupt_seed_is_quarantined_outside_the_worktree(self) -> None:
+        seed = self.tmp / "seed"
+        (seed / ".git").mkdir(parents=True)
+        (seed / ".git/HEAD").write_text("garbage\n")
+        with mock.patch.dict(os.environ, dict(self.env, ENV_SYNC_SEED_DIR=str(seed)), clear=False):
+            cfg = Config.from_env()
+        envsync._quarantine_seed(cfg)
+        self.assertFalse((seed / ".git").exists())
+        # The bridge stages top-level worktree files with `git add -A`; a
+        # quarantine inside the seed would be committed to env-sync.
+        self.assertEqual(list(seed.glob(".git.invalid-*")), [])
+        self.assertEqual(len(list(self.tmp.glob("seed.git.invalid-*"))), 1)
+
+    def test_clone_timeout_defaults_leave_headroom(self) -> None:
+        with mock.patch.dict(
+            os.environ,
+            dict(
+                self.env,
+                ENV_SYNC_CLONE_TIMEOUT="",
+                ENV_SYNC_SEED_CLONE_TIMEOUT="",
+                ENV_SYNC_SEED_FETCH_TIMEOUT="",
+            ),
+            clear=False,
+        ):
+            cfg = Config.from_env()
+        # 180s was the old default; a healthy clone already took 166s, so a
+        # slightly larger branch failed the whole restore.
+        self.assertEqual(cfg.clone_timeout, 300.0)
+        self.assertEqual(cfg.seed_fetch_timeout, 60.0)
+        self.assertEqual(cfg.restore_env_deadline, 720.0)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

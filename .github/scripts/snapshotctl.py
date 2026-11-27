@@ -1,0 +1,673 @@
+#!/usr/bin/env python3
+"""snapshotctl - the single entry point for CI environment snapshots.
+
+Commands
+--------
+  save-workspace [--refresh-fp]   index target worktrees / fingerprints
+  snapshot                        push env-sync, capture, publish a generation
+  restore-env                     restore $HOME (branch, v3 release, legacy)
+  restore-targets                 restore records + target workspaces
+  list                            show published generations
+  verify [generation]             download and checksum every object
+  prune                           delete generations beyond the retention count
+
+The bash scripts in .github/scripts are thin wrappers around these commands so
+the workflow files do not need to change while the implementation is replaced.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+import time
+import traceback
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from snapshot.capture import (  # noqa: E402
+    Build,
+    capture_env_from_home,
+    capture_records,
+    capture_targets,
+    make_generation,
+)
+from snapshot.config import Config, main_config  # noqa: E402
+from snapshot.manifest import Manifest, Section, manifest_asset_name  # noqa: E402
+from snapshot.restore import restore_env, restore_targets  # noqa: E402
+from snapshot.store import ReleaseStore  # noqa: E402
+from snapshot.targets_index import (  # noqa: E402
+    entries_for_capture,
+    index_targets,
+    load_index,
+    refresh_fingerprints,
+)
+from snapshot.util import (  # noqa: E402
+    SnapshotError,
+    atomic_write,
+    atomic_write_json,
+    ensure_dir,
+    error,
+    gh,
+    human_bytes,
+    log,
+    remove_tree,
+    require_tools,
+    sha256_bytes,
+    warn,
+    which,
+)
+
+
+# --------------------------------------------------------------------- helpers
+def _now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _parse_iso(value: str) -> int:
+    import calendar
+
+    try:
+        return int(calendar.timegm(time.strptime(value, "%Y-%m-%dT%H:%M:%SZ")))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def _tail(data: bytes, lines: int = 12) -> str:
+    text = data.decode("utf-8", "replace").strip().splitlines()
+    return "\n".join(text[-lines:])
+
+
+def _privacy_check(cfg: Config) -> None:
+    """The packages contain the whole $HOME and every chat message.
+
+    Publishing them to a public repository would be an unrecoverable leak, so
+    verify visibility unless the caller explicitly opted out for local tests.
+    """
+    if cfg.allow_public or not cfg.repo:
+        return
+    if not which("gh"):
+        warn("gh is unavailable; skipping the private-repository check")
+        return
+    raw = gh(
+        "repo",
+        "view",
+        cfg.repo,
+        "--json",
+        "isPrivate",
+        "--jq",
+        ".isPrivate",
+        timeout=60,
+        check=False,
+    )
+    if raw.strip() != "true":
+        raise SnapshotError(
+            f"SESSIONS_REPO={cfg.repo} is not verifiably private "
+            f"(isPrivate={raw.strip() or 'unknown'}); refusing to publish chat/env snapshots"
+        )
+
+
+def _durable_marker() -> Path:
+    root = Path(os.environ.get("RUNNER_TEMP") or "/tmp")
+    return root / "snapshot-env.durable"
+
+
+def _run_env_sync(cfg: Config) -> bool:
+    """Ask the bridge's own incremental sync to push the branch first.
+
+    The branch remains the freshest source; the release is the fallback.  A
+    failed push does not abort the run: the caller packs a fresh release env
+    from $HOME instead, which is exactly what the operator needs if the branch
+    is broken.
+    """
+    if not cfg.env_sync_enabled:
+        log("env-sync push disabled by SNAPSHOT_DISABLE_ENV_SYNC")
+        return False
+    script = cfg.sessions_dir / "opencode/config/scripts/env-sync.sh"
+    if not script.is_file():
+        log(f"env-sync push skipped: {script} is missing")
+        return False
+    wait = os.environ.get("ENV_SYNC_WAIT_SECONDS", "8")
+    env = {
+        "ENV_SYNC_WHY": "run-end",
+        "ENV_SYNC_TIMEOUT": os.environ.get("ENV_SYNC_TIMEOUT", "180"),
+        "ENV_SYNC_WAIT_LOCK": "1",
+        "ENV_SYNC_WAIT_SECONDS": wait,
+    }
+    last: str = ""
+    for attempt in (1, 2):
+        started = time.monotonic()
+        try:
+            # `run()` already kills the whole process group on timeout.  Do not
+            # depend on the coreutils `timeout` binary here: a missing helper
+            # must degrade to "branch push unavailable", not abort the release
+            # capture that follows.
+            proc = safe_run(
+                ["bash", str(script)],
+                env=env,
+                timeout=320,
+                capture=True,
+            )
+            rc = proc.returncode
+            output = (proc.stdout or b"") + (proc.stderr or b"")
+        except Exception as exc:  # noqa: BLE001 - branch push is best effort
+            rc = -1
+            output = b""
+            last = str(exc)
+            warn(f"run-end env-sync attempt {attempt}/2 could not start: {exc}")
+        took = time.monotonic() - started
+        if rc == 0:
+            marker = _durable_marker()
+            ensure_dir(marker.parent)
+            atomic_write(marker, b"")
+            log(f"run-end env-sync ok in {took:.1f}s; branch state is durable")
+            return True
+        last = _tail(output) or last
+        warn(
+            f"run-end env-sync attempt {attempt}/2 failed rc={rc} "
+            f"after {took:.1f}s (75 means the bridge holds the lock)"
+        )
+        if last:
+            for line in last.splitlines()[-6:]:
+                print(f"  env-sync: {line}", flush=True)
+        if attempt == 1:
+            time.sleep(2)
+    return False
+
+
+def safe_run(*args, **kwargs):
+    """run() without raising on a nonzero rc (env-sync owns its retry policy)."""
+    from snapshot import util
+
+    kwargs["check"] = False
+    return util.run(*args, **kwargs)
+
+
+def _remote_has(store: ReleaseStore, section: Section | None) -> bool:
+    if not section or not section.parts:
+        return False
+    try:
+        remote = store.assets(refresh=True)
+    except Exception as exc:  # noqa: BLE001 - carrying is an optimization
+        # A transient API failure must not abort a snapshot whose branch push
+        # already made the state durable.  Treat it as "not verified" and pack
+        # a fresh section instead of trusting remote objects we cannot list.
+        warn(f"could not verify remote objects for {section.label}: {exc}")
+        return False
+    return all(
+        part.name in remote and remote[part.name].size == part.bytes
+        for part in section.parts
+    )
+
+
+def _env_pack_due(cfg: Config, previous: Manifest | None, sync_ok: bool) -> bool:
+    if cfg.env_full_capture == "always":
+        return True
+    if cfg.env_full_capture == "never":
+        return False
+    if not sync_ok:
+        # No fresh branch push this round: the release must carry the state.
+        return True
+    if previous is None or previous.env is None or previous.env_db is None:
+        return True
+    packed = _parse_iso(previous.env_packed_at())
+    if not packed:
+        return True
+    interval = float(os.environ.get("SNAPSHOT_ENV_PACK_INTERVAL_HOURS", "12"))
+    return (time.time() - packed) >= interval * 3600
+
+
+def _targets_fingerprint(cfg: Config, index: dict) -> tuple[str, list[dict], str]:
+    entries = entries_for_capture(cfg, index)
+    if not entries:
+        return "", [], ""
+    if any(not str(entry.get("fp") or "") for entry in entries):
+        return "", entries, "mixed"
+    pairs = sorted(f"{entry['dir']}={entry['fp']}" for entry in entries)
+    digest = sha256_bytes(("\n".join(pairs) + "\n").encode())
+    modes = {str(entry.get("mode") or "dirtar") for entry in entries}
+    if modes == {"dirtar-slim"}:
+        mode = "dirtar-slim"
+    elif modes == {"dirtar"}:
+        mode = "dirtar"
+    else:
+        mode = "mixed"
+    return digest, entries, mode
+
+
+def _env_sync_commit(cfg: Config) -> str:
+    if not cfg.env_sync_enabled:
+        return ""
+    raw = gh(
+        "api",
+        f"repos/{cfg.repo}/commits/env-sync",
+        "--jq",
+        ".sha",
+        timeout=20,
+        check=False,
+    )
+    return raw.strip() if raw.strip() and " " not in raw.strip() else ""
+
+
+def _non_opencode_timing(started: float) -> None:
+    total = int(time.monotonic() - started)
+    print(f"snapshot total: {total}s", flush=True)
+    if total > 30:
+        warn(
+            f"snapshot total {total}s exceeds the 30s advisory "
+            "(env-sync network latency is the usual cause)"
+        )
+    pre = os.environ.get("PRE_OPENCODE_T0", "")
+    post = os.environ.get("POST_OPENCODE_T0", "")
+    open_start = os.environ.get("OPENCODE_START_T0", "")
+    try:
+        pre_i, post_i, open_i = int(pre), int(post), int(open_start)
+    except (TypeError, ValueError):
+        warn("non-opencode timing unavailable (missing PRE_OPENCODE_T0/OPENCODE_START_T0/POST_OPENCODE_T0)")
+        return
+    if pre_i <= 0 or post_i <= 0 or open_i <= 0:
+        warn("non-opencode timing unavailable (missing PRE_OPENCODE_T0/OPENCODE_START_T0/POST_OPENCODE_T0)")
+        return
+    setup = open_i - pre_i
+    tail = int(time.time()) - post_i
+    combined = setup + tail
+    print(
+        f"non-opencode timing: total {combined}s (setup {setup}s + post-run {tail}s; target <60s)",
+        flush=True,
+    )
+    if combined > 60:
+        warn(
+            f"non-opencode CI time {combined}s exceeds the 60s target "
+            f"(setup {setup}s + post-run {tail}s)"
+        )
+
+
+# -------------------------------------------------------------------- commands
+def cmd_save_workspace(cfg: Config, args) -> int:
+    require_tools(["git"], label="save-workspace")
+    ensure_dir(cfg.sessions_dir / "state")
+    ensure_dir(cfg.sessions_dir / "tasks")
+    ensure_dir(cfg.sessions_dir / "sessions")
+    snap = ensure_dir(cfg.sessions_dir / "workspace-snapshots")
+    if not args.refresh_fp:
+        # The previous implementation cleared the old per-target snapshot
+        # directories on every save.  Keep doing that so stale bundles from an
+        # older format cannot accumulate or be mistaken for the current index.
+        for child in snap.iterdir():
+            if child.name == "index.json":
+                continue
+            if child.is_dir() or child.is_symlink():
+                remove_tree(child)
+    index_path = snap / "index.json"
+    if not index_path.is_file():
+        atomic_write_json(index_path, {"version": 3, "snapshots": []})
+    if args.refresh_fp:
+        log("refreshing target fingerprints only (pre-pack pass)")
+        index = refresh_fingerprints(cfg)
+    else:
+        index = index_targets(cfg)
+    log(f"target snapshot index: {len(index.get('snapshots') or [])} entries")
+    return 0
+
+
+def cmd_snapshot(cfg: Config, args) -> int:
+    require_tools(["gh", "git", "tar", "split"], label="snapshot")
+    started = time.monotonic()
+    _privacy_check(cfg)
+
+    live_db = cfg.home / ".local/share/opencode/opencode.db"
+    if live_db.is_file():
+        try:
+            import sqlite3
+
+            conn = sqlite3.connect(f"file:{live_db}?mode=ro", uri=True)
+            try:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            finally:
+                conn.close()
+            log("sqlite WAL checkpointed")
+        except Exception as exc:  # noqa: BLE001 - a busy WAL is not fatal
+            warn(f"sqlite WAL checkpoint skipped: {exc}")
+
+    sync_ok = False
+    if not args.skip_env_sync:
+        sync_ok = _run_env_sync(cfg)
+    branch_commit = ""
+    if sync_ok:
+        try:
+            branch_commit = _env_sync_commit(cfg)
+        except Exception as exc:  # noqa: BLE001 - provenance only
+            warn(f"could not record the env-sync branch commit: {exc}")
+    print(
+        f"snapshot timing: env-sync {'ok' if sync_ok else 'not durable'} "
+        f"({time.monotonic() - started:.1f}s)",
+        flush=True,
+    )
+
+    store = ReleaseStore(cfg)
+    try:
+        previous_manifests = store.valid_manifests(limit=max(3, cfg.keep_generations + 1))
+    except Exception as exc:  # noqa: BLE001 - capture may still proceed
+        warn(f"could not list previous generations: {exc}")
+        previous_manifests = []
+    previous = previous_manifests[0] if previous_manifests else None
+    # Env completeness and target completeness are independent: a generation
+    # published during a targets failure still has a perfectly usable env, and
+    # vice versa.  Requiring both used to force a needless full env re-pack
+    # whenever the previous generation was records/targets-only.
+    previous_env_complete = bool(previous and previous.env and previous.env_db)
+    previous_targets_complete = bool(previous and previous.targets)
+
+    generation = make_generation(cfg)
+    build = Build.create(cfg, generation)
+    log(f"generation {generation} ({cfg.summary()})")
+    env_section: Section | None = None
+    env_db_section: Section | None = None
+    env_source = "none"
+    env_at = ""
+    try:
+        # ---------------------------------------------------------- environment
+        pack_env = _env_pack_due(cfg, previous if previous_env_complete else None, sync_ok)
+        if (
+            not pack_env
+            and previous_env_complete
+            and _remote_has(store, previous.env)
+            and _remote_has(store, previous.env_db)
+        ):
+            env_section = previous.env.carried(previous.generation)
+            env_db_section = previous.env_db.carried(previous.generation)
+            env_source = f"carried:{previous.generation}"
+            env_at = previous.env_packed_at()
+            log(
+                f"env carried from {previous.generation} "
+                f"(packed {env_at}); env-sync branch is the fresh source"
+            )
+        else:
+            try:
+                env_section, env_db_section = capture_env_from_home(cfg, build)
+                env_source = "live-home" if not sync_ok else "live-home-after-sync"
+                env_at = _now()
+                log(
+                    f"env captured from $HOME: {human_bytes(env_section.bytes)} packed, "
+                    f"db {human_bytes(env_db_section.bytes)}"
+                )
+            except Exception as exc:  # noqa: BLE001 - keep targets/records usable
+                if previous_env_complete and _remote_has(
+                    store, previous.env
+                ) and _remote_has(store, previous.env_db):
+                    warn(f"env capture failed ({exc}); carrying the previous env")
+                    env_section = previous.env.carried(previous.generation)
+                    env_db_section = previous.env_db.carried(previous.generation)
+                    env_source = f"carried-after-error:{previous.generation}"
+                    env_at = previous.env_packed_at()
+                else:
+                    warn(f"env capture failed ({exc}); publishing without an env section")
+
+        # -------------------------------------------------------------- records
+        # Records and targets are independent of env completeness.  A failure
+        # here must not throw away a perfectly usable env package (the old
+        # shell writer dropped the failed section and published the rest).
+        records_section: Section | None = None
+        target_fp, target_entries, target_mode = "", [], ""
+        index: dict = {"snapshots": []}
+        try:
+            index_path = cfg.sessions_dir / "workspace-snapshots/index.json"
+            if not index_path.is_file():
+                index_targets(cfg)
+            else:
+                # The workflow normally ran save-workspace earlier.  Re-hash now
+                # so a file appended during env-sync is represented by the tar.
+                refresh_fingerprints(cfg)
+            index = load_index(cfg)
+            target_fp, target_entries, target_mode = _targets_fingerprint(cfg, index)
+        except Exception as exc:  # noqa: BLE001 - env capture still matters
+            warn(f"target index refresh failed ({exc}); targets will be omitted")
+        try:
+            records_section = capture_records(cfg, build)
+        except Exception as exc:  # noqa: BLE001 - env capture still matters
+            warn(f"records capture failed ({exc}); publishing without records")
+
+        # -------------------------------------------------------------- targets
+        targets_section: Section | None = None
+        carried_targets = False
+        if target_entries:
+            prev_fp = str((previous.sources or {}).get("targets_fp") or "") if previous else ""
+            if (
+                previous_targets_complete
+                and target_fp
+                and prev_fp == target_fp
+                and _remote_has(store, previous.targets)
+            ):
+                targets_section = previous.targets.carried(previous.generation)
+                carried_targets = True
+                log(
+                    f"targets carried from {previous.generation} "
+                    f"(fingerprint {target_fp[:12]}, {len(target_entries)} workspace(s))"
+                )
+            else:
+                try:
+                    targets_section = capture_targets(cfg, index, build)
+                except Exception as exc:  # noqa: BLE001
+                    if previous and previous.targets and _remote_has(store, previous.targets):
+                        warn(f"targets capture failed ({exc}); carrying the previous package")
+                        targets_section = previous.targets.carried(previous.generation)
+                        carried_targets = True
+                    else:
+                        warn(f"targets capture failed ({exc}); publishing without targets")
+        else:
+            log("no target workspaces to capture")
+
+        if env_section is None and targets_section is None:
+            raise SnapshotError("nothing was captured (no env and no targets)")
+
+        manifest = Manifest(
+            generation=generation,
+            created_at=_now(),
+            env=env_section,
+            env_db=env_db_section,
+            targets=targets_section,
+            records=records_section,
+            run={
+                "id": os.environ.get("GITHUB_RUN_ID", ""),
+                "attempt": os.environ.get("GITHUB_RUN_ATTEMPT", ""),
+                "commit": os.environ.get("GITHUB_SHA", ""),
+                "ref": os.environ.get("GITHUB_REF_NAME", ""),
+            },
+            sources={
+                "env": env_source,
+                "env_packed_at": env_at,
+                "env_sync": "ok" if sync_ok else "unavailable",
+                "env_sync_commit": branch_commit,
+                "targets_fp": target_fp,
+                "targets_mode": target_mode,
+                "targets_carried_from": previous.generation if carried_targets else "",
+            },
+            notes={
+                "split_size": cfg.split_size,
+                "env_full_capture": cfg.env_full_capture,
+            },
+        )
+        manifest_path = build.tmp / manifest_asset_name(generation)
+        atomic_write_json(manifest_path, manifest.to_dict())
+        log(
+            f"manifest ready: env={env_source} targets={target_mode or 'none'} "
+            f"records={'yes' if records_section else 'no'} "
+            f"objects={len(build.all_parts())}"
+        )
+
+        # -------------------------------------------------------------- publish
+        try:
+            store.publish(manifest, manifest_path, build.assets_for(manifest))
+        except Exception as exc:  # noqa: BLE001
+            # Never pretend a torn generation is usable: the manifest is last,
+            # so readers keep using the previous complete generation.
+            warn(f"publish failed ({exc}); the previous generation remains authoritative")
+            if sync_ok:
+                # The branch already holds the final state.  Failing the whole
+                # step would skip relay/notify for a transient GitHub hiccup.
+                return 0
+            return 1
+
+        keep = [manifest]
+        for candidate in previous_manifests:
+            if candidate.generation == manifest.generation:
+                continue
+            if len(keep) >= cfg.keep_generations:
+                break
+            keep.append(candidate)
+        if not args.no_prune:
+            try:
+                store.prune(keep)
+            except Exception as exc:  # noqa: BLE001 - pruning is best effort
+                warn(f"prune failed: {exc}")
+
+        log(
+            f"published generation {generation}: "
+            f"env={human_bytes(env_section.bytes) if env_section else '-'} "
+            f"targets={human_bytes(targets_section.bytes) if targets_section else '-'} "
+            f"records={human_bytes(records_section.bytes) if records_section else '-'}"
+        )
+        return 0
+    finally:
+        build.cleanup()
+        _non_opencode_timing(started)
+
+
+def cmd_restore_env(cfg: Config, args) -> int:
+    require_tools(["git", "rsync", "tar"], label="restore-env")
+    if not which("gh"):
+        warn("gh is unavailable; only the env-sync branch/bootstrap path can work")
+    if not (cfg.home / ".config").is_dir():
+        ensure_dir(cfg.home / ".config")
+    ensure_dir(cfg.home / ".local/share")
+    ensure_dir(cfg.home / ".opencode")
+    source = restore_env(cfg)
+    log(f"environment source: {source}")
+    return 0
+
+
+def cmd_restore_targets(cfg: Config, args) -> int:
+    require_tools(["git", "tar"], label="restore-targets")
+    restore_targets(cfg)
+    return 0
+
+
+def cmd_list(cfg: Config, args) -> int:
+    store = ReleaseStore(cfg)
+    manifests = store.valid_manifests(limit=max(1, args.limit))
+    if not manifests:
+        print("no v3 generations found", flush=True)
+        return 0
+    for manifest in manifests:
+        sections = []
+        for name in ("env", "env_db", "targets", "records"):
+            section = getattr(manifest, name)
+            if section is None:
+                continue
+            sections.append(
+                f"{name}={section.state}:{human_bytes(section.bytes)}"
+            )
+        print(
+            f"{manifest.generation}  created={manifest.created_at}  "
+            f"env_at={manifest.env_packed_at()}  " + " ".join(sections),
+            flush=True,
+        )
+    return 0
+
+
+def cmd_verify(cfg: Config, args) -> int:
+    store = ReleaseStore(cfg)
+    manifests = store.valid_manifests(limit=1) if not args.generation else []
+    if args.generation:
+        name = manifest_asset_name(args.generation)
+        manifest = store.fetch_manifest(name)
+        manifests = [manifest]
+    if not manifests:
+        raise SnapshotError("no generation to verify")
+    manifest = manifests[0]
+    temp = Path(cfg.state_dir) / f"verify-{manifest.generation}"
+    remove_tree(temp)
+    ensure_dir(temp)
+    try:
+        for label, section in (
+            ("env", manifest.env),
+            ("env_db", manifest.env_db),
+            ("targets", manifest.targets),
+            ("records", manifest.records),
+        ):
+            if not section or not section.parts:
+                continue
+            store.download_section(section, temp / label)
+            log(f"verified {label}: {len(section.parts)} object(s)")
+        log(f"generation {manifest.generation} is complete")
+    finally:
+        remove_tree(temp)
+    return 0
+
+
+def cmd_prune(cfg: Config, args) -> int:
+    store = ReleaseStore(cfg)
+    keep = max(1, int(args.keep))
+    manifests = store.valid_manifests(limit=keep)
+    if not manifests:
+        log("nothing to prune")
+        return 0
+    store.prune(manifests[:keep])
+    return 0
+
+
+# ------------------------------------------------------------------------ main
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="snapshotctl", description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("save-workspace", help="index target worktrees")
+    p.add_argument("--refresh-fp", action="store_true", help="only re-hash fingerprints")
+    p.set_defaults(func=cmd_save_workspace)
+
+    p = sub.add_parser("snapshot", help="capture and publish one generation")
+    p.add_argument("--skip-env-sync", action="store_true", help="do not push the env-sync branch")
+    p.add_argument("--no-prune", action="store_true", help="keep every old generation")
+    p.set_defaults(func=cmd_snapshot)
+
+    p = sub.add_parser("restore-env", help="restore $HOME")
+    p.set_defaults(func=cmd_restore_env)
+
+    p = sub.add_parser("restore-targets", help="restore records and workspace targets")
+    p.set_defaults(func=cmd_restore_targets)
+
+    p = sub.add_parser("list", help="list published generations")
+    p.add_argument("--limit", type=int, default=10)
+    p.set_defaults(func=cmd_list)
+
+    p = sub.add_parser("verify", help="download and checksum a generation")
+    p.add_argument("generation", nargs="?", default="")
+    p.set_defaults(func=cmd_verify)
+
+    p = sub.add_parser("prune", help="delete generations beyond retention")
+    p.add_argument("--keep", type=int, default=2)
+    p.set_defaults(func=cmd_prune)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    cfg = main_config()
+    try:
+        return int(args.func(cfg, args) or 0)
+    except SnapshotError as exc:
+        error(str(exc))
+        return 1
+    except KeyboardInterrupt:
+        error("interrupted")
+        return 130
+    except Exception:  # noqa: BLE001 - show a real traceback, not a silent rc
+        traceback.print_exc()
+        error("unexpected snapshot failure (traceback above)")
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

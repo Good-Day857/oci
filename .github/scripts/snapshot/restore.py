@@ -1,0 +1,975 @@
+"""Restore v3: verify a complete generation, stage it, then apply it.
+
+No snapshot bytes touch a live path until the archive checksum, the SQLite
+database and (for workspaces) the target fingerprints have all passed.  Target
+directories are swapped with rename(2) and rolled back if verification fails.
+"""
+
+from __future__ import annotations
+
+import errno
+import os
+import re
+import shutil
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Sequence
+
+from .config import Config
+from .envsync import BranchInfo, apply as apply_branch, prepare as prepare_branch, probe as probe_branch
+from .envsync import seed_after_apply, token_overlay, token_overlay_api
+from .manifest import Manifest
+from .pack import (
+    Codec,
+    decompress_file,
+    detect_codec_from_file,
+    extract_tar,
+    install_sqlite_file,
+    rsync_apply,
+    sqlite_quick_check,
+)
+from .store import LegacyMeta, ReleaseStore, _parse_iso
+from .targets_index import (
+    SAFE_DIR_RE,
+    fingerprint,
+    load_index,
+    save_index,
+)
+from .util import (
+    IntegrityError,
+    SnapshotError,
+    ensure_dir,
+    env_flag,
+    git,
+    log,
+    remove_tree,
+    require_space,
+    sha256_file,
+    warn,
+)
+
+
+@dataclass
+class EnvCandidate:
+    kind: str  # "new" | "legacy"
+    label: str
+    epoch: int
+    manifest: Manifest | None = None
+    meta: LegacyMeta | None = None
+    store: ReleaseStore | None = None
+
+    @property
+    def when(self) -> str:
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.epoch)) if self.epoch else "unknown"
+
+
+@dataclass
+class TargetCandidate:
+    kind: str
+    label: str
+    epoch: int
+    manifest: Manifest | None = None
+    meta: LegacyMeta | None = None
+    store: ReleaseStore | None = None
+
+
+def _new_store(cfg: Config, tag: str | None = None) -> ReleaseStore:
+    return ReleaseStore(cfg, tag)
+
+
+def _legacy_epoch(meta: LegacyMeta) -> int:
+    return meta.epoch
+
+
+def collect_env_candidates(cfg: Config) -> list[EnvCandidate]:
+    out: list[EnvCandidate] = []
+    seen: set[tuple[str, str]] = set()
+    # The primary tag is authoritative, but a v3 generation may also have been
+    # copied/mirrored to the insurance tag by an operator.  Reading both costs
+    # one extra manifest listing and makes a broken primary release recoverable
+    # without a code change.
+    for tag in (cfg.tag, cfg.fallback_tag):
+        try:
+            store = _new_store(cfg, tag)
+            for manifest in store.valid_manifests(limit=6):
+                if not manifest.env or not manifest.env_db:
+                    continue
+                if manifest.env.state == "branch" or manifest.env_db.state == "branch":
+                    continue
+                epoch = _parse_iso(manifest.env_packed_at())
+                key = ("new", f"{tag}/{manifest.generation}")
+                if key in seen:
+                    continue
+                seen.add(key)
+                out.append(
+                    EnvCandidate(
+                        kind="new",
+                        label=f"{tag}/{manifest.generation}",
+                        epoch=epoch,
+                        manifest=manifest,
+                        store=store,
+                    )
+                )
+        except Exception as exc:  # noqa: BLE001 - legacy fallback still matters
+            warn(f"could not list v3 env manifests on {tag}: {exc}")
+    for tag in (cfg.tag, cfg.fallback_tag):
+        try:
+            store = _new_store(cfg, tag)
+            meta = store.legacy_meta()
+            if not meta:
+                continue
+            if not store.legacy_asset_names("stage-env.tar.gz" if meta.asset.startswith("stage-") else "env.tar.gz") \
+               and not store.legacy_asset_names("home.tar.gz"):
+                continue
+            key = ("legacy", f"{tag}/{meta.asset}")
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(
+                EnvCandidate(
+                    kind="legacy",
+                    label=f"{tag}/{meta.asset}",
+                    epoch=_legacy_epoch(meta),
+                    meta=meta,
+                    store=store,
+                )
+            )
+        except Exception as exc:  # noqa: BLE001
+            warn(f"could not inspect legacy env tag {tag}: {exc}")
+    # Sort by content age; on a tie the primary tag stays first because it was
+    # appended first and Python's sort is stable.
+    out.sort(key=lambda c: c.epoch, reverse=True)
+    return out
+
+
+def collect_target_candidates(cfg: Config) -> list[TargetCandidate]:
+    out: list[TargetCandidate] = []
+    seen: set[tuple[str, str]] = set()
+    for tag in (cfg.tag, cfg.fallback_tag):
+        try:
+            store = _new_store(cfg, tag)
+            for manifest in store.valid_manifests(limit=6):
+                if not (manifest.targets or manifest.records):
+                    continue
+                epoch = _parse_iso(manifest.created_at)
+                key = ("new", f"{tag}/{manifest.generation}")
+                if key in seen:
+                    continue
+                seen.add(key)
+                out.append(
+                    TargetCandidate(
+                        kind="new",
+                        label=f"{tag}/{manifest.generation}",
+                        epoch=epoch,
+                        manifest=manifest,
+                        store=store,
+                    )
+                )
+        except Exception as exc:  # noqa: BLE001
+            warn(f"could not list v3 target manifests on {tag}: {exc}")
+    for tag in (cfg.tag, cfg.fallback_tag):
+        try:
+            store = _new_store(cfg, tag)
+            meta = store.legacy_meta()
+            if not meta:
+                continue
+            prefix = "stage-targets.tar.gz" if meta.asset.startswith("stage-") else "targets.tar.gz"
+            if not store.legacy_asset_names(prefix):
+                continue
+            key = ("legacy", f"{tag}/{meta.asset}")
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(
+                TargetCandidate(
+                    kind="legacy",
+                    label=f"{tag}/{meta.asset}",
+                    epoch=_legacy_epoch(meta),
+                    meta=meta,
+                    store=store,
+                )
+            )
+        except Exception as exc:  # noqa: BLE001
+            warn(f"could not inspect legacy target tag {tag}: {exc}")
+    out.sort(key=lambda c: c.epoch, reverse=True)
+    return out
+
+
+# ---------------------------------------------------------------- env apply
+def _decompress_parts(parts: Sequence[Path], out: Path, codec: str) -> None:
+    ensure_dir(out.parent)
+    if len(parts) == 1:
+        src = parts[0]
+        if codec == "zstd":
+            decompress_file(src, out, Codec("zstd", "", "zst"))
+        elif codec == "gzip":
+            decompress_file(src, out, Codec("gzip", "", "gz"))
+        elif codec == "raw":
+            shutil.copyfile(src, out)
+        else:
+            raise SnapshotError(f"unsupported db codec {codec}")
+        return
+    combined = out.with_name(out.name + ".combined")
+    with open(combined, "wb") as fh:
+        for part in parts:
+            with open(part, "rb") as src:
+                shutil.copyfileobj(src, fh, 8 << 20)
+    try:
+        _decompress_parts([combined], out, codec)
+    finally:
+        try:
+            combined.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def _install_db(cfg: Config, db_file: Path) -> None:
+    """Install a verified SQLite file atomically (shared transport helper)."""
+    target = cfg.home / ".local/share/opencode/opencode.db"
+    install_sqlite_file(db_file, target)
+
+
+def _stage_new_env(cfg: Config, candidate: EnvCandidate) -> Path:
+    assert candidate.manifest and candidate.store
+    manifest = candidate.manifest
+    if not manifest.env or not manifest.env_db:
+        raise SnapshotError("manifest has no complete env section")
+    stage = cfg.path(f"stage-env-{manifest.generation}")
+    remove_tree(stage)
+    try:
+        total = sum(p.bytes for p in manifest.env.parts) + sum(
+            p.bytes for p in manifest.env_db.parts
+        )
+        ensure_dir(cfg.state_dir)
+        require_space(cfg.state_dir, total * 2 + (256 << 20), "env restore staging")
+        home_parts = candidate.store.download_section(manifest.env, stage / "download")
+        db_parts = candidate.store.download_section(manifest.env_db, stage / "download-db")
+        home = ensure_dir(stage / "home")
+        t0 = time.monotonic()
+        extract_tar(home_parts, home, manifest.env.format, label="env home extract")
+        db_file = stage / "opencode.db"
+        _decompress_parts(db_parts, db_file, manifest.env_db.format)
+        expected_bytes = int(manifest.env_db.extra.get("db_bytes") or 0)
+        expected_sha = str(manifest.env_db.extra.get("db_sha256") or "")
+        if expected_bytes and db_file.stat().st_size != expected_bytes:
+            raise IntegrityError(
+                f"restored database size mismatch ({db_file.stat().st_size} != {expected_bytes})"
+            )
+        if expected_sha and sha256_file(db_file) != expected_sha:
+            raise IntegrityError("restored database checksum mismatch")
+        ok, message = sqlite_quick_check(db_file)
+        if not ok:
+            raise IntegrityError(f"restored database failed quick_check: {message}")
+        if not (home / ".config/opencode").is_dir() and not (home / ".local/share/opencode").is_dir():
+            raise SnapshotError("env archive does not look like an OpenCode home directory")
+        log(f"env staged from {candidate.label} in {time.monotonic() - t0:.1f}s")
+        return stage
+    except BaseException:
+        remove_tree(stage)
+        raise
+
+
+def _apply_staged_env(cfg: Config, stage: Path) -> None:
+    home = stage / "home"
+    db_file = stage / "opencode.db"
+    excludes = [
+        "/.ssh",
+        "/.config/gh",
+        "/.gitconfig",
+        "/.git-credentials",
+        "/work",
+    ]
+    # The v3 env archive never contains the DB (it is a separate section) and
+    # the legacy stage moved it out.  Keep rsync's DB handling off so the
+    # dedicated verified install below is the only writer.
+    rsync_apply(
+        home,
+        cfg.home,
+        excludes=excludes,
+        timeout=cfg.restore_env_deadline,
+        install_db=False,
+    )
+    if db_file.is_file():
+        _install_db(cfg, db_file)
+    log("environment applied to $HOME")
+
+
+def _legacy_codec(parts: Sequence[Path]) -> str:
+    if not parts:
+        raise SnapshotError("empty legacy archive")
+    codec = detect_codec_from_file(parts[0])
+    return {
+        "gzip": "tar.gz",
+        "zstd": "tar.zst",
+        "xz": "tar.xz",
+        "bzip2": "tar.bz2",
+        "raw": "tar",
+    }[codec.name]
+
+
+def _legacy_env_assets(store: ReleaseStore, meta: LegacyMeta) -> tuple[list[str], int, str]:
+    section = meta.data.get("env") or {}
+    prefixes = (
+        ["stage-env.tar.gz", "env.tar.gz", "home.tar.gz"]
+        if meta.asset.startswith("stage-")
+        else ["env.tar.gz", "home.tar.gz"]
+    )
+    names = store.legacy_section_names(section, prefixes)
+    if names:
+        return names, int(section.get("bytes") or 0), str(section.get("sha256") or "")
+    return [], 0, ""
+
+
+def _stage_legacy_env(cfg: Config, candidate: EnvCandidate) -> Path:
+    assert candidate.meta and candidate.store
+    names, expected_bytes, expected_sha = _legacy_env_assets(candidate.store, candidate.meta)
+    if not names:
+        raise SnapshotError(f"{candidate.label}: no env assets")
+    stage = cfg.path("stage-env-legacy")
+    remove_tree(stage)
+    download = ensure_dir(stage / "download")
+    ensure_dir(cfg.state_dir)
+    require_space(cfg.state_dir, expected_bytes * 2 + (256 << 20), "legacy env staging")
+    parts = candidate.store.fetch_legacy_parts(names, expected_bytes, expected_sha, download)
+    home = ensure_dir(stage / "home")
+    extract_tar(parts, home, _legacy_codec(parts), label="legacy env extract")
+    db = home / ".local/share/opencode/opencode.db"
+    for suffix in ("-wal", "-shm"):
+        try:
+            Path(str(db) + suffix).unlink()
+        except FileNotFoundError:
+            pass
+    if db.is_file():
+        ok, message = sqlite_quick_check(db)
+        if not ok:
+            raise IntegrityError(f"legacy database failed quick_check: {message}")
+        os.replace(db, stage / "opencode.db")
+    else:
+        warn("legacy env package has no opencode.db; restoring files only")
+    if not (home / ".config/opencode").is_dir() and not (home / ".local/share/opencode").is_dir():
+        raise SnapshotError("legacy env archive does not look like a home directory")
+    log(f"legacy env staged from {candidate.label}")
+    return stage
+
+
+def release_epoch(candidates: Sequence[EnvCandidate]) -> int:
+    return max((candidate.epoch for candidate in candidates), default=0)
+
+
+def branch_is_preferred(branch: BranchInfo, candidates: Sequence[EnvCandidate]) -> bool:
+    if not branch.available:
+        return False
+    # A failed/partial freshness probe (epoch 0) must not silently prefer an
+    # older release.  Attempt the branch; apply() still verifies its payload
+    # epoch and ``release_fallback_allowed`` permits the release if the clone
+    # fails.
+    if not branch.epoch:
+        return True
+    rel = release_epoch(candidates)
+    # R2904: when the release was packed at least as recently as the branch
+    # tip, it is the cheaper and equally fresh source.  Only a strictly newer
+    # branch justifies the multi-hundred-MB clone.
+    return not rel or branch.epoch > rel
+
+
+def release_fallback_allowed(cfg: Config, branch: BranchInfo, rel_epoch: int) -> bool:
+    if not branch.available:
+        return True
+    if not branch.epoch:
+        # Freshness is unknown: the branch was attempted first, so falling back
+        # is safer than refusing to boot anything.
+        return True
+    if not rel_epoch:
+        # There is no release candidate at all.  Falling back here means the
+        # repository baseline (bootstrap), not an older release, so the R2904
+        # stale-overwrite guard does not apply.
+        return True
+    if rel_epoch >= branch.epoch:
+        return True
+    return cfg.allow_stale_release
+
+
+def assert_absence_not_stale(cfg: Config, branch: BranchInfo, rel_epoch: int) -> None:
+    if branch.available or not rel_epoch:
+        return
+    age_hours = (time.time() - rel_epoch) / 3600
+    if age_hours > cfg.env_max_age_hours and not cfg.allow_stale_release:
+        raise SnapshotError(
+            f"env-sync is unavailable ({branch.reason}) and the newest release env is "
+            f"{age_hours:.1f}h old (> {cfg.env_max_age_hours:.0f}h); refusing to boot a stale "
+            "environment that the bridge would push back over the branch"
+        )
+
+
+_VERSION_RE = re.compile(r'BRIDGE_VERSION\s*=\s*"(r?[0-9]+)"')
+
+
+def _bridge_version(path: Path) -> int:
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return 0
+    match = _VERSION_RE.search(text)
+    if not match:
+        return 0
+    digits = re.sub(r"\D", "", match.group(1))
+    return int(digits) if digits else 0
+
+
+def guard_bridge_version(cfg: Config) -> None:
+    """R2925: never boot an environment whose bridge code is newer than git."""
+    repo = cfg.sessions_dir / "opencode/config/v2lib/version.ts"
+    live = cfg.home / ".config/opencode/v2lib/version.ts"
+    repo_num, live_num = _bridge_version(repo), _bridge_version(live)
+    if repo_num and live_num and live_num > repo_num:
+        raise SnapshotError(
+            f"bridge code regression: restored env (r{live_num}) is newer than git "
+            f"main (r{repo_num}); commit the code to main before restoring (R2925 loss guard)"
+        )
+    if repo_num and live_num:
+        log(f"bridge code freshness ok: live=r{live_num} repo=r{repo_num}")
+
+
+def _apply_branch_source(cfg: Config) -> str:
+    checkout, info = prepare_branch(cfg)
+    try:
+        info = apply_branch(cfg, checkout, info)
+        token_overlay(cfg, checkout)
+        seed_after_apply(cfg, checkout)
+        return f"env-sync ({info.commit[:12] or '?'}, age {info.age_min}min)"
+    finally:
+        remove_tree(cfg.path("envsync"))
+
+
+def restore_env(cfg: Config) -> str:
+    branch = probe_branch(cfg)
+    candidates = collect_env_candidates(cfg)
+    rel_epoch = release_epoch(candidates)
+    branch_error: Exception | None = None
+
+    if branch_is_preferred(branch, candidates):
+        try:
+            source = _apply_branch_source(cfg)
+            guard_bridge_version(cfg)
+            return source
+        except Exception as exc:  # noqa: BLE001
+            branch_error = exc
+            msg = f"env-sync restore failed: {exc}"
+            if release_fallback_allowed(cfg, branch, rel_epoch):
+                warn(f"{msg}; release fallback is safe (release is not older)")
+            else:
+                raise SnapshotError(
+                    f"{msg}; refusing an older release env over the fresh env-sync branch "
+                    f"(branch {branch.commit[:12] or '?'}, "
+                    f"release {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(rel_epoch)) if rel_epoch else 'none'}). "
+                    "Set ENV_ALLOW_STALE_RELEASE=1 only for a deliberate "
+                    "availability-over-freshness trade-off."
+                ) from exc
+    elif branch.available and candidates:
+        log(
+            f"env-sync branch is not newer than the release "
+            f"(branch commit {branch.commit[:12] or '?'}); using release packages"
+        )
+
+    if not candidates:
+        if isinstance(branch_error, IntegrityError):
+            # A corrupt branch DB must not be replaced by an empty baseline:
+            # the bridge would push that empty state back over the branch.
+            raise SnapshotError(
+                "env-sync branch failed integrity verification and no release fallback exists: "
+                f"{branch_error}"
+            ) from branch_error
+        warn("no usable environment snapshot; bootstrapping from the repository baseline")
+        return "bootstrap"
+
+    assert_absence_not_stale(cfg, branch, rel_epoch)
+
+    errors: list[str] = []
+    integrity_failure = isinstance(branch_error, IntegrityError)
+    for candidate in candidates:
+        stage = None
+        try:
+            if candidate.kind == "new":
+                stage = _stage_new_env(cfg, candidate)
+            else:
+                stage = _stage_legacy_env(cfg, candidate)
+            _apply_staged_env(cfg, stage)
+            if branch.available:
+                # Never clone the branch just for a missing token; the contents
+                # API is enough and keeps the fallback fast.
+                token_overlay_api(cfg)
+            guard_bridge_version(cfg)
+            return f"{candidate.label} ({candidate.when})"
+        except Exception as exc:  # noqa: BLE001
+            integrity_failure = integrity_failure or isinstance(exc, IntegrityError)
+            errors.append(f"{candidate.label}: {exc}")
+            warn(f"env candidate {candidate.label} rejected: {exc}")
+        finally:
+            if stage is not None:
+                remove_tree(stage)
+    if integrity_failure:
+        # A checksum/size/quick_check failure is not an availability problem.
+        # Booting the baseline would hide tampering or a truncated object, so
+        # fail the step and leave the previous environment authoritative.
+        raise SnapshotError(
+            "environment snapshots failed integrity verification: " + " | ".join(errors[-3:])
+        )
+    # Preserve the historical availability contract: a transient network
+    # failure must not prevent the job from booting the repository baseline.
+    warn(
+        "all environment snapshots failed; bootstrapping from the repository baseline "
+        f"({len(errors)} candidate(s): {' | '.join(errors[-3:])})"
+    )
+    return "bootstrap"
+
+
+# ------------------------------------------------------------- targets apply
+def _records_entries() -> list[str]:
+    return ["workspace-snapshots", "state", "tasks", "sessions", "loop-state.md"]
+
+
+def _safe_index(index: dict[str, Any]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for entry in index.get("snapshots") or []:
+        if not isinstance(entry, dict):
+            continue
+        name = entry.get("dir")
+        if not isinstance(name, str) or not SAFE_DIR_RE.fullmatch(name) or name in (".", ".."):
+            warn(f"ignoring unsafe index entry {name!r}")
+            continue
+        out.append(entry)
+    return out
+
+
+def _move_with_backup(src: Path, dst: Path, backup_root: Path) -> Path | None:
+    """Move src to dst, preserving the old dst under backup_root.
+
+    `backup_root` is inside the destination directory, so the old -> backup
+    rename is always same-filesystem.  The staged source may live on another
+    filesystem (GitHub's /tmp); in that case copy next to `dst` first and then
+    rename, so the live path still changes atomically.
+
+    On any failure the previous dst is put back before raising.  Callers only
+    append to their rollback list after this returns, so this function must be
+    self-healing: otherwise a failed copy would leave the workspace deleted.
+    """
+    ensure_dir(dst.parent)
+    ensure_dir(backup_root)
+    saved: Path | None = None
+    if dst.exists() or dst.is_symlink():
+        saved = backup_root / dst.name
+        if saved.exists() or saved.is_symlink():
+            remove_tree(saved)
+        os.replace(dst, saved)
+    incoming: Path | None = None
+    try:
+        try:
+            os.replace(src, dst)
+        except OSError as exc:
+            if exc.errno != errno.EXDEV:
+                raise
+            incoming = dst.parent / f".snapshot-incoming-{dst.name}-{os.getpid()}"
+            remove_tree(incoming)
+            shutil.copytree(src, incoming, symlinks=True)
+            os.replace(incoming, dst)
+            remove_tree(src)
+    except BaseException:
+        # Drop a half-written incoming tree, then restore the old dst.
+        if incoming is not None:
+            remove_tree(incoming)
+        try:
+            if dst.exists() or dst.is_symlink():
+                remove_tree(dst)
+            if saved is not None and (saved.exists() or saved.is_symlink()):
+                os.replace(saved, dst)
+        except OSError as restore_exc:
+            warn(f"failed to restore {dst} after an apply error: {restore_exc}")
+        raise
+    return saved
+
+
+def _rollback_moves(moves: list[tuple[Path, Path | None]]) -> None:
+    for original, saved in reversed(moves):
+        try:
+            if original.exists() or original.is_symlink():
+                remove_tree(original)
+            if saved is not None and (saved.exists() or saved.is_symlink()):
+                os.replace(saved, original)
+        except OSError as exc:
+            warn(f"rollback failed for {original}: {exc}")
+
+
+def _apply_records(cfg: Config, stage: Path) -> tuple[list[tuple[Path, Path | None]], Path]:
+    backup = cfg.sessions_dir / f".snapshot-backup-{int(time.time())}-{os.getpid()}"
+    moves: list[tuple[Path, Path | None]] = []
+    try:
+        for name in _records_entries():
+            src = stage / name
+            if not src.exists():
+                continue
+            dst = cfg.sessions_dir / name
+            saved = _move_with_backup(src, dst, backup)
+            moves.append((dst, saved))
+    except BaseException:
+        # A later record file failed after earlier ones were swapped.  Undo
+        # the partial application so the live sessions dir never holds a
+        # mixed-generation record set (index from gen N, tasks from gen N-1).
+        _rollback_moves(moves)
+        remove_tree(backup)
+        raise
+    return moves, backup
+
+
+def _rebuild_slim(cfg: Config, entry: dict[str, Any]) -> None:
+    name = str(entry["dir"])
+    target = cfg.targets_dir / name
+    if not target.is_dir():
+        raise SnapshotError(f"slim target {name} missing after extraction")
+    if not (target / ".git").exists():
+        remote = str(entry.get("repo") or "")
+        branch = str(entry.get("branch") or "")
+        commit = str(entry.get("commit") or "")
+        git(target, "init", "-q", timeout=30)
+        if remote:
+            git(target, "remote", "add", "origin", remote, timeout=15)
+        ok = False
+        if commit:
+            proc = git(target, "fetch", "-q", "--depth=1", "origin", commit, timeout=60)
+            ok = proc.returncode == 0
+        if not ok and branch:
+            proc = git(target, "fetch", "-q", "--depth=1", "origin", branch, timeout=60)
+            if proc.returncode == 0 and commit:
+                proc2 = git(target, "cat-file", "-e", f"{commit}^{{commit}}", timeout=15)
+                ok = proc2.returncode == 0
+        if ok and commit:
+            if branch:
+                git(target, "update-ref", f"refs/heads/{branch}", commit, timeout=15)
+                git(target, "symbolic-ref", "HEAD", f"refs/heads/{branch}", timeout=15)
+                git(target, "update-ref", f"refs/remotes/origin/{branch}", commit, timeout=15)
+            else:
+                git(target, "update-ref", "--no-deref", "HEAD", commit, timeout=15)
+            git(target, "reset", "-q", "--mixed", timeout=30)
+        else:
+            # Never leave a workspace without .git (the next save would drop it
+            # from the index).  Keep the worktree as a local commit.
+            git(target, "add", "-A", timeout=120)
+            git(
+                target,
+                "-c",
+                "user.name=opencode-ci",
+                "-c",
+                "user.email=opencode-ci@users.noreply.github.com",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "snapshot restore fallback: remote fetch failed",
+                timeout=120,
+            )
+            warn(f"slim target {name}: remote fetch failed; kept a local commit")
+    for nested in entry.get("nested") or []:
+        nd = str(nested.get("dir") or "")
+        if not nd:
+            continue
+        sub = target / nd
+        if not sub.is_dir() or (sub / ".git").exists():
+            continue
+        remote = str(nested.get("repo") or "")
+        branch = str(nested.get("branch") or "")
+        commit = str(nested.get("commit") or "")
+        git(sub, "init", "-q", timeout=30)
+        if remote:
+            git(sub, "remote", "add", "origin", remote, timeout=15)
+        ok = False
+        if commit:
+            proc = git(sub, "fetch", "-q", "--depth=1", "origin", commit, timeout=60)
+            ok = proc.returncode == 0
+        if not ok and branch:
+            proc = git(sub, "fetch", "-q", "--depth=1", "origin", branch, timeout=60)
+            if proc.returncode == 0 and commit:
+                ok = git(sub, "cat-file", "-e", f"{commit}^{{commit}}", timeout=15).returncode == 0
+        if ok and commit:
+            if branch:
+                git(sub, "update-ref", f"refs/heads/{branch}", commit, timeout=15)
+                git(sub, "symbolic-ref", "HEAD", f"refs/heads/{branch}", timeout=15)
+                git(sub, "update-ref", f"refs/remotes/origin/{branch}", commit, timeout=15)
+            else:
+                git(sub, "update-ref", "--no-deref", "HEAD", commit, timeout=15)
+            git(sub, "reset", "-q", "--mixed", timeout=30)
+        else:
+            git(sub, "add", "-A", timeout=120)
+            git(
+                sub,
+                "-c",
+                "user.name=opencode-ci",
+                "-c",
+                "user.email=opencode-ci@users.noreply.github.com",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "slim restore fallback: nested remote fetch failed",
+                timeout=120,
+            )
+            warn(f"nested slim target {name}/{nd}: remote fetch failed; kept a local commit")
+
+
+def _apply_targets(cfg: Config, stage: Path, index: dict[str, Any]) -> None:
+    entries = _safe_index(index)
+    backup = cfg.targets_dir / f".snapshot-backup-{int(time.time())}-{os.getpid()}"
+    moves: list[tuple[Path, Path | None]] = []
+    try:
+        # A missing target in the archive is not corruption: index entries are
+        # deliberately kept for workspaces that vanished so a later generation
+        # can revive them.  The reverse (archive entry missing from the index)
+        # is ignored too; records own the index.
+        available = [e for e in entries if (stage / str(e["dir"])).is_dir()]
+        missing = [str(e["dir"]) for e in entries if not (stage / str(e["dir"])).is_dir()]
+        if missing:
+            warn(
+                "index lists workspaces absent from this generation (kept as-is): "
+                + ", ".join(missing[:8])
+            )
+        if not available:
+            raise SnapshotError("target archive contains none of the indexed workspaces")
+        for entry in available:
+            src = stage / str(entry["dir"])
+            dst = cfg.targets_dir / str(entry["dir"])
+            saved = _move_with_backup(src, dst, backup)
+            moves.append((dst, saved))
+        for entry in available:
+            if str(entry.get("mode") or "").startswith("dirtar"):
+                _rebuild_slim(cfg, entry)
+        bad: list[str] = []
+        strict = env_flag("SNAPSHOT_STRICT_TARGET_FP", False)
+        for entry in available:
+            name = str(entry["dir"])
+            want = str(entry.get("fp") or "")
+            if not want:
+                continue
+            got = fingerprint(cfg.targets_dir / name)
+            if got != want:
+                bad.append(f"{name} index={want[:12]} packed={got[:12]}")
+                entry["fp"] = got
+                entry["saved_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        if bad:
+            message = "restored target fingerprint differs from the index: " + "; ".join(bad[:6])
+            if strict:
+                raise SnapshotError(message)
+            # Same policy as the previous implementation: the package itself
+            # was checksum-verified and tar completed, so a differing fp means
+            # a writer touched the worktree while it was being packed.  Keep
+            # the restored tree, correct the index so the next generation does
+            # not treat it as unchanged, and make the event visible.
+            warn(message + " (package verified; refreshing the index)")
+            save_index(cfg, index)
+        remove_tree(backup)
+        log(
+            f"targets applied: {len(available)}/{len(entries)} workspace(s), "
+            f"{'strict ' if strict else ''}fingerprints checked"
+        )
+    except BaseException:
+        _rollback_moves(moves)
+        remove_tree(backup)
+        raise
+
+
+@dataclass
+class TargetStage:
+    records: Path
+    targets: Path
+    roots: list[Path]
+
+    def cleanup(self) -> None:
+        for root in self.roots:
+            remove_tree(root)
+
+
+def _stage_new_targets(cfg: Config, candidate: TargetCandidate) -> TargetStage:
+    assert candidate.manifest and candidate.store
+    manifest = candidate.manifest
+    gen = manifest.generation
+    rec_root = cfg.sessions_dir / f".snapshot-stage-{gen}-records"
+    tgt_root = cfg.targets_dir / f".snapshot-stage-{gen}-targets"
+    remove_tree(rec_root)
+    remove_tree(tgt_root)
+    ensure_dir(rec_root)
+    ensure_dir(tgt_root)
+    downloads = cfg.path(f"download-targets-{gen}")
+    remove_tree(downloads)
+    try:
+        ensure_dir(cfg.state_dir)
+        total = sum(
+            p.bytes for section in (manifest.records, manifest.targets) if section for p in section.parts
+        )
+        require_space(cfg.state_dir, total * 2 + (256 << 20), "target restore staging")
+        require_space(
+            cfg.targets_dir,
+            (sum(p.bytes for p in manifest.targets.parts) if manifest.targets else 0) * 4
+            + (256 << 20),
+            "target workspace extraction",
+        )
+        require_space(
+            cfg.sessions_dir,
+            (sum(p.bytes for p in manifest.records.parts) if manifest.records else 0) * 4
+            + (64 << 20),
+            "records extraction",
+        )
+        if manifest.records:
+            parts = candidate.store.download_section(manifest.records, downloads / "records")
+            extract_tar(parts, rec_root, manifest.records.format, label="records extract")
+        elif (cfg.sessions_dir / "workspace-snapshots/index.json").is_file():
+            # A targets-only generation is unusual (save step always writes
+            # records).  The live index is still a safe manifest of what the
+            # archive contains.
+            ensure_dir(rec_root / "workspace-snapshots")
+            shutil.copy2(
+                cfg.sessions_dir / "workspace-snapshots/index.json",
+                rec_root / "workspace-snapshots/index.json",
+            )
+        if manifest.targets:
+            parts = candidate.store.download_section(manifest.targets, downloads / "targets")
+            extract_tar(parts, tgt_root, manifest.targets.format, label="targets extract")
+    except BaseException:
+        remove_tree(rec_root)
+        remove_tree(tgt_root)
+        remove_tree(downloads)
+        raise
+    remove_tree(downloads)
+    if not (rec_root / "workspace-snapshots/index.json").is_file():
+        raise SnapshotError("records section has no workspace-snapshots/index.json")
+    return TargetStage(rec_root, tgt_root, [rec_root, tgt_root])
+
+
+def _stage_legacy_targets(cfg: Config, candidate: TargetCandidate) -> TargetStage:
+    assert candidate.meta and candidate.store
+    prefix = "stage-targets.tar.gz" if candidate.meta.asset.startswith("stage-") else "targets.tar.gz"
+    section = candidate.meta.data.get("targets") or {}
+    names = candidate.store.legacy_section_names(section, [prefix])
+    if not names:
+        raise SnapshotError(f"{candidate.label}: no targets assets")
+    expected_bytes = int(section.get("bytes") or 0)
+    expected_sha = str(section.get("sha256") or "")
+    token = f"{os.getpid()}-{int(time.time())}"
+    base = cfg.sessions_dir / f".snapshot-stage-legacy-{token}"
+    tgt_root = cfg.targets_dir / f".snapshot-stage-legacy-{token}"
+    remove_tree(base)
+    remove_tree(tgt_root)
+    ensure_dir(base)
+    ensure_dir(tgt_root)
+    try:
+        require_space(cfg.sessions_dir, expected_bytes * 3 + (256 << 20), "legacy target staging")
+        require_space(cfg.targets_dir, expected_bytes * 3 + (256 << 20), "legacy target extraction")
+        parts = candidate.store.fetch_legacy_parts(
+            names, expected_bytes, expected_sha, ensure_dir(base / "download")
+        )
+        raw = ensure_dir(base / "raw")
+        extract_tar(parts, raw, _legacy_codec(parts), label="legacy targets extract")
+        # Optional standalone records asset is newer than the copy embedded in
+        # the targets package (targets can be carried while records change).
+        rsec = candidate.meta.data.get("records") or {}
+        rnames = candidate.store.legacy_section_names(rsec, ["records.tar.gz"])
+        if rnames:
+            try:
+                rparts = candidate.store.fetch_legacy_parts(
+                    rnames,
+                    int(rsec.get("bytes") or 0),
+                    str(rsec.get("sha256") or ""),
+                    ensure_dir(base / "download-records"),
+                )
+                rec = ensure_dir(base / "records-overlay")
+                extract_tar(rparts, rec, _legacy_codec(rparts), label="legacy records extract")
+                if (rec / "workspace-snapshots/index.json").is_file():
+                    for name in _records_entries():
+                        if (rec / name).exists():
+                            if (raw / name).exists():
+                                remove_tree(raw / name)
+                            shutil.move(str(rec / name), str(raw / name))
+                    log("legacy standalone records overlaid")
+            except Exception as exc:  # noqa: BLE001
+                warn(f"legacy records overlay failed; keeping the embedded copy: {exc}")
+        # Split the legacy package into records and target directories.  The
+        # records half stays on the sessions filesystem so applying it is a
+        # pure rename; target children are moved to a sibling staging dir of
+        # TARGETS_DIR (shutil.move handles a cross-device /tmp copy).
+        records_stage = ensure_dir(base / "records")
+        for name in _records_entries():
+            src = raw / name
+            if src.exists():
+                shutil.move(str(src), str(records_stage / name))
+        for child in list(raw.iterdir()):
+            if not child.is_dir() or child.is_symlink():
+                continue
+            if not SAFE_DIR_RE.fullmatch(child.name):
+                warn(f"ignoring unsafe legacy target name {child.name!r}")
+                continue
+            shutil.move(str(child), str(tgt_root / child.name))
+        if not (records_stage / "workspace-snapshots/index.json").is_file():
+            current = cfg.sessions_dir / "workspace-snapshots/index.json"
+            if not current.is_file():
+                raise SnapshotError("legacy target package has no workspace-snapshots/index.json")
+            ensure_dir(records_stage / "workspace-snapshots")
+            shutil.copy2(current, records_stage / "workspace-snapshots/index.json")
+    except BaseException:
+        remove_tree(base)
+        remove_tree(tgt_root)
+        raise
+    remove_tree(base / "raw")
+    return TargetStage(records_stage, tgt_root, [base, tgt_root])
+
+
+def restore_targets(cfg: Config) -> bool:
+    if os.environ.get("CI_RECOVERY", "0") == "1":
+        log("clean recovery: skipping target workspace restore")
+        ensure_dir(cfg.targets_dir)
+        for child in cfg.targets_dir.iterdir():
+            remove_tree(child)
+        return True
+    candidates = collect_target_candidates(cfg)
+    errors: list[str] = []
+    for candidate in candidates:
+        stage: TargetStage | None = None
+        try:
+            if candidate.kind == "new":
+                stage = _stage_new_targets(cfg, candidate)
+            else:
+                stage = _stage_legacy_targets(cfg, candidate)
+            if not any(stage.targets.iterdir()):
+                # A records-only generation is legitimate (no target
+                # workspaces changed or none exist).  Apply the index and
+                # finish without touching TARGETS_DIR.
+                rec_moves, rec_backup = _apply_records(cfg, stage.records)
+                remove_tree(rec_backup)
+                log(f"records applied from {candidate.label} (no target workspaces)")
+                return True
+            # Apply records first (the index), then workspaces transactionally.
+            rec_moves, rec_backup = _apply_records(cfg, stage.records)
+            try:
+                index = load_index(cfg)
+                _apply_targets(cfg, stage.targets, index)
+            except BaseException:
+                _rollback_moves(rec_moves)
+                remove_tree(rec_backup)
+                raise
+            remove_tree(rec_backup)
+            log(f"targets source: {candidate.label}")
+            return True
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"{candidate.label}: {exc}")
+            warn(f"target candidate {candidate.label} rejected: {exc}")
+        finally:
+            if stage is not None:
+                stage.cleanup()
+    if candidates:
+        # Same availability contract as env restore: a corrupt target package
+        # keeps the fresh git baseline instead of failing the whole run.  The
+        # records were rolled back by the failed candidate, so the live tree is
+        # still self-consistent.
+        warn(
+            "all target snapshots failed; keeping the fresh git baseline "
+            f"({len(errors)} candidate(s): {' | '.join(errors[-3:])})"
+        )
+    else:
+        warn("no target workspace snapshot found; keeping the fresh git baseline")
+    return False

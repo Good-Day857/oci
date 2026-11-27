@@ -1,0 +1,368 @@
+"""Target-workspace indexing and fingerprints.
+
+The index is a small JSON file and is captured with the records section.  A
+target entry records exactly what the archive contains, so restore can verify
+the extracted tree before it is allowed to replace a live workspace.
+
+Fingerprint
+-----------
+The formula is deliberately the one the previous implementation used:
+
+    sha256("head=<commit>\\nbranch=<branch>\\nworktree=<manifest>\\n")
+
+where <manifest> is sha256 over the sorted `sha256sum` lines of every file in
+the worktree (all `.git` paths pruned).  Keeping the formula byte-compatible
+means an index written by the old save step remains verifiable by the new
+restore and vice versa during a rolling deployment.
+
+The manifest is computed in Python with a bounded thread pool instead of one
+`sha256sum` process per batch; the output is assembled in sorted order so the
+result never depends on scheduling.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import stat
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+
+from .config import Config
+from .util import (
+    SnapshotError,
+    atomic_write_json,
+    ensure_dir,
+    git,
+    git_text,
+    log,
+    read_json,
+    warn,
+)
+
+_HASH_CHUNK = 1 << 20
+_HASH_WORKERS = max(2, min(16, (os.cpu_count() or 4)))
+
+INDEX_VERSION = 3
+SAFE_DIR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,180}$")
+
+
+def _iso() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _read_text(path: Path, default: str = "") -> str:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return default
+
+
+def _hash_one(repo_dir: Path, rel: str) -> tuple[str, str] | None:
+    path = repo_dir / rel
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as fh:
+            while True:
+                block = fh.read(_HASH_CHUNK)
+                if not block:
+                    break
+                h.update(block)
+    except OSError:
+        # The old pipeline (`find -type f | sha256sum`) silently omitted
+        # unreadable files.  Omit them here too so save and restore agree.
+        return None
+    return h.hexdigest(), rel
+
+
+def _sha_line(digest: str, rel: str) -> str:
+    """Format one line exactly like GNU coreutils ``sha256sum``.
+
+    sha256sum escapes backslash, newline and carriage return in file names and
+    prefixes the whole line with a backslash when it did so.  The fingerprint
+    must stay byte-identical to the old `find | sha256sum` pipeline, otherwise
+    a single oddly named file would invalidate every old index entry.
+    """
+    if "\\" in rel or "\n" in rel or "\r" in rel:
+        escaped = rel.replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r")
+        return f"\\{digest}  ./{escaped}\n"
+    return f"{digest}  ./{rel}\n"
+
+
+def _worktree_manifest(repo_dir: Path) -> str:
+    paths: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(repo_dir):
+        # `find -name .git -prune` never descends into a .git directory, and
+        # os.walk must not follow symlinked directories either (it doesn't by
+        # default, but they are listed in dirnames).
+        dirnames[:] = sorted(d for d in dirnames if d != ".git")
+        for name in filenames:
+            if name == ".git":
+                continue
+            path = Path(dirpath) / name
+            try:
+                st = path.lstat()
+            except OSError:
+                continue
+            # Match `find -type f`: regular files only.  Symlinks, FIFOs,
+            # sockets and device nodes are not hashed (opening a FIFO would
+            # otherwise block the snapshot forever).
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            paths.append(path.relative_to(repo_dir).as_posix())
+    # `sort -z` is a byte-wise sort in the runner's C locale.  Sorting the
+    # filesystem-encoded bytes keeps the manifest identical even for names
+    # that are not valid UTF-8.
+    paths.sort(key=os.fsencode)
+    if not paths:
+        return hashlib.sha256(b"").hexdigest()
+    with ThreadPoolExecutor(max_workers=_HASH_WORKERS) as pool:
+        rows = [row for row in pool.map(lambda rel: _hash_one(repo_dir, rel), paths) if row]
+    # Reproduce the previous `find | sort | xargs sha256sum` byte stream:
+    # "<hex>  ./<path>\n" (two spaces, leading './').
+    payload = "".join(_sha_line(digest, rel) for digest, rel in rows)
+    return hashlib.sha256(payload.encode("utf-8", "surrogateescape")).hexdigest()
+
+
+def fingerprint(repo_dir: Path) -> str:
+    head = git_text(repo_dir, "rev-parse", "HEAD", timeout=30)
+    branch = git_text(repo_dir, "symbolic-ref", "--short", "HEAD", timeout=15)
+    worktree = _worktree_manifest(repo_dir)
+    return hashlib.sha256(
+        f"head={head}\nbranch={branch}\nworktree={worktree}\n".encode()
+    ).hexdigest()
+
+
+def _has_unmerged(repo_dir: Path) -> bool:
+    proc = git(repo_dir, "ls-files", "-u", timeout=30)
+    return bool((proc.stdout or b"").strip())
+
+
+def _commit_on_remote(repo_dir: Path, commit: str) -> bool:
+    if not commit:
+        return False
+    proc = git(repo_dir, "branch", "-r", "--contains", commit, timeout=30)
+    text = (proc.stdout or b"").decode("utf-8", "replace")
+    return bool(text.strip())
+
+
+def _nested_repos(repo_dir: Path) -> list[dict[str, str]]:
+    out: list[dict[str, str]] = []
+    for dirpath, dirnames, filenames in os.walk(repo_dir):
+        rel_dir = Path(dirpath).relative_to(repo_dir)
+        depth = len(rel_dir.parts)
+        if depth == 0:
+            # Never treat the top-level repository as nested.
+            dirnames[:] = [d for d in dirnames if d != ".git"]
+            continue
+        if depth > 2:
+            # `find -mindepth 2 -maxdepth 3 -name .git` only sees nested
+            # repositories directly below the root or one directory deeper.
+            dirnames[:] = []
+            continue
+        if ".git" not in dirnames:
+            continue
+        dirnames[:] = [d for d in dirnames if d != ".git"]
+        nested = Path(dirpath)
+        remote = git_text(nested, "remote", "get-url", "origin", timeout=15)
+        branch = git_text(nested, "symbolic-ref", "--short", "HEAD", timeout=15)
+        commit = git_text(nested, "rev-parse", "HEAD", timeout=15)
+        if not (remote and branch and commit and _commit_on_remote(nested, commit)):
+            continue
+        out.append(
+            {
+                "dir": nested.relative_to(repo_dir).as_posix(),
+                "repo": remote,
+                "branch": branch,
+                "commit": commit,
+            }
+        )
+    return out
+
+
+def _entry_map(index: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
+    for entry in index.get("snapshots") or []:
+        if not isinstance(entry, dict):
+            continue
+        name = entry.get("dir")
+        if isinstance(name, str) and SAFE_DIR_RE.fullmatch(name) and name not in (".", ".."):
+            out[name] = entry
+    return out
+
+
+def load_index(cfg: Config) -> dict[str, Any]:
+    path = cfg.sessions_dir / "workspace-snapshots" / "index.json"
+    data = read_json(path)
+    if not isinstance(data, dict) or not isinstance(data.get("snapshots"), list):
+        if path.exists():
+            warn(f"workspace index is invalid; starting a fresh index ({path})")
+        data = {"version": INDEX_VERSION, "snapshots": []}
+    data.setdefault("version", INDEX_VERSION)
+    data.setdefault("snapshots", [])
+    return data
+
+
+def save_index(cfg: Config, index: dict[str, Any]) -> None:
+    path = cfg.sessions_dir / "workspace-snapshots" / "index.json"
+    ensure_dir(path.parent)
+    index["version"] = INDEX_VERSION
+    index["saved_at"] = _iso()
+    atomic_write_json(path, index)
+
+
+def index_targets(cfg: Config) -> dict[str, Any]:
+    """Refresh every existing target's entry and write the index atomically."""
+    ensure_dir(cfg.sessions_dir / "workspace-snapshots")
+    ensure_dir(cfg.targets_dir)
+    index = load_index(cfg)
+    old = _entry_map(index)
+    by_dir: dict[str, dict[str, Any]] = dict(old)
+    seen: set[str] = set()
+
+    for target in sorted(cfg.targets_dir.iterdir(), key=lambda p: p.name):
+        if target.is_symlink() or not target.is_dir():
+            continue
+        if not (target / ".git").exists():
+            continue
+        name = target.name
+        if not SAFE_DIR_RE.fullmatch(name) or name in (".", ".."):
+            warn(f"ignoring target with unsafe directory name: {name!r}")
+            continue
+        seen.add(name)
+        branch = git_text(target, "symbolic-ref", "--short", "HEAD", timeout=15)
+        commit = git_text(target, "rev-parse", "HEAD", timeout=15)
+        remote = git_text(target, "remote", "get-url", "origin", timeout=15)
+        prior = old.get(name) or {}
+        prior_mode = str(prior.get("mode") or "")
+        prior_commit = str(prior.get("commit") or "")
+
+        slim = False
+        if (
+            commit
+            and branch
+            and commit == prior_commit
+            and prior_mode == "dirtar-slim"
+            and not (target / ".gitmodules").exists()
+            and not _has_unmerged(target)
+        ):
+            slim = True
+        elif commit and branch and remote and not (target / ".gitmodules").exists() and not _has_unmerged(target):
+            # Fetch once so a commit already on the remote can use the slim
+            # (worktree-only) representation.  Failure just means full mode.
+            git(
+                target,
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                "origin",
+                f"+refs/heads/{branch}:refs/remotes/origin/{branch}",
+                timeout=20,
+            )
+            slim = _commit_on_remote(target, commit)
+
+        mode = "dirtar-slim" if slim else "dirtar"
+        if mode == "dirtar":
+            # Preserve staged/untracked state in the archive via a stash object,
+            # exactly as the old snapshot did.  A clean tree produces no stash.
+            stash = git_text(target, "stash", "create", f"snapshot-{int(time.time())}", timeout=60)
+            if stash:
+                git(target, "stash", "store", "-m", "snapshot", stash, timeout=30)
+        nested = _nested_repos(target) if mode == "dirtar-slim" else []
+        fp = fingerprint(target)
+        by_dir[name] = {
+            "repo": remote,
+            "dir": name,
+            "mode": mode,
+            "fp": fp,
+            "bundle": "",
+            "worktree": "",
+            "branch": branch,
+            "commit": commit,
+            "saved_at": _iso(),
+            "nested": nested,
+        }
+        log(f"index target {name}: commit={commit[:12] or '-'} mode={mode} fp={fp[:12]}")
+
+    # Keep entries for directories that are currently missing: restore will
+    # revive them from the next archive.  Only drop unsafe/symlink entries.
+    for name, entry in list(by_dir.items()):
+        target = cfg.targets_dir / name
+        if target.is_symlink():
+            log(f"drop symlink target {name!r} from index")
+            by_dir.pop(name, None)
+            continue
+        if name not in seen and not target.exists():
+            # Missing target: keep the old entry so a later restore can
+            # resurrect it (the previous behaviour was deliberately
+            # conservative here).
+            continue
+    index["snapshots"] = [by_dir[name] for name in sorted(by_dir)]
+    save_index(cfg, index)
+    log(f"target index: {len(index['snapshots'])} entr(y/ies)")
+    return index
+
+
+def refresh_fingerprints(cfg: Config) -> dict[str, Any]:
+    """Recompute fingerprints only, without fetch/stash/mode changes.
+
+    Called immediately before packing so a file appended while env-sync and
+    records were being written is included in the fingerprint of the tree the
+    tar actually reads.
+    """
+    index = load_index(cfg)
+    for entry in index.get("snapshots") or []:
+        if not isinstance(entry, dict):
+            continue
+        name = entry.get("dir")
+        if not isinstance(name, str) or not SAFE_DIR_RE.fullmatch(name):
+            continue
+        target = cfg.targets_dir / name
+        if target.is_symlink() or not target.is_dir():
+            continue
+        fp = fingerprint(target)
+        entry["fp"] = fp
+        entry["saved_at"] = _iso()
+        log(f"refresh fp {name}: {fp[:12]}")
+    save_index(cfg, index)
+    return index
+
+
+def entries_for_capture(cfg: Config, index: dict[str, Any]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for entry in index.get("snapshots") or []:
+        if not isinstance(entry, dict):
+            warn(f"skipping malformed target index entry {entry!r}")
+            continue
+        name = entry.get("dir")
+        if not isinstance(name, str) or not SAFE_DIR_RE.fullmatch(name):
+            warn(f"skipping unsafe target index entry {name!r}")
+            continue
+        target = cfg.targets_dir / name
+        if target.is_symlink() or not target.is_dir():
+            warn(f"target {name} is missing; keeping its index entry for a later restore")
+            continue
+        out.append(entry)
+    return out
+
+
+def target_fingerprint(cfg: Config, name: str) -> str:
+    target = cfg.targets_dir / name
+    if not target.is_dir() or target.is_symlink():
+        raise SnapshotError(f"target {name} is missing after restore")
+    return fingerprint(target)
+
+
+def set_entry_fp(cfg: Config, name: str, fp: str) -> None:
+    index = load_index(cfg)
+    changed = False
+    for entry in index.get("snapshots") or []:
+        if entry.get("dir") == name:
+            entry["fp"] = fp
+            entry["saved_at"] = _iso()
+            changed = True
+    if changed:
+        save_index(cfg, index)

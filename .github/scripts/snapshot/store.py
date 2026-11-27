@@ -1,0 +1,623 @@
+"""GitHub Release transport for immutable snapshot generations.
+
+The release is an object store, not a mutable directory:
+
+  * each generation owns uniquely named objects:  g<gen>.<section>.<NNN>.<suf>
+  * the manifest is uploaded last:                 snapshot.<gen>.json
+  * readers list manifests and validate every referenced object
+
+Consequently an interrupted upload can only create unreferenced garbage.  A
+reader never has to guess whether a set of pages belongs together, and no
+mutable `meta.json` pointer is required.
+"""
+
+from __future__ import annotations
+
+import calendar
+import json
+import os
+import re
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Sequence
+
+from .config import Config
+from .manifest import Manifest, Section, manifest_asset_name
+from .util import (
+    IntegrityError,
+    SnapshotError,
+    ensure_dir,
+    gh,
+    gh_json,
+    human_bytes,
+    log,
+    remove_tree,
+    require_space,
+    run,
+    sha256_file,
+    warn,
+)
+
+
+@dataclass
+class Asset:
+    name: str
+    id: int
+    size: int
+    created_at: str = ""
+
+
+@dataclass
+class LegacyMeta:
+    tag: str
+    data: dict
+    asset: str
+    epoch: int = 0
+
+    @property
+    def env_parts(self) -> list[tuple[str, int, str]]:
+        return _legacy_parts(self.data.get("env") or {})
+
+    @property
+    def targets_parts(self) -> list[tuple[str, int, str]]:
+        return _legacy_parts(self.data.get("targets") or {})
+
+    @property
+    def records_parts(self) -> list[tuple[str, int, str]]:
+        return _legacy_parts(self.data.get("records") or {})
+
+
+def _legacy_parts(section: dict) -> list[tuple[str, int, str]]:
+    """Return [(name, bytes, sha)] for old meta.json sections."""
+    name = section.get("name") or ""
+    if isinstance(name, str) and name:
+        return [(name, int(section.get("bytes") or 0), str(section.get("sha256") or ""))]
+    return []
+
+
+def _natural_key(name: str):
+    return [int(part) if part.isdigit() else part for part in re.split(r"(\d+)", name)]
+
+
+def _parse_iso(value: str) -> int:
+    try:
+        return int(calendar.timegm(time.strptime(value, "%Y-%m-%dT%H:%M:%SZ")))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+class ReleaseStore:
+    def __init__(self, cfg: Config, tag: str | None = None):
+        self.cfg = cfg
+        self.tag = tag or cfg.tag
+        self._assets: dict[str, Asset] | None = None
+        self._release_id: int | None = None
+
+    # ---------------------------------------------------------------- assets
+    def _release(self) -> dict | None:
+        data = gh_json(
+            "api",
+            f"repos/{self.cfg.repo}/releases/tags/{self.tag}",
+            timeout=60,
+            check=False,
+        )
+        return data if isinstance(data, dict) else None
+
+    def release_id(self) -> int | None:
+        if self._release_id is not None:
+            return self._release_id
+        data = self._release()
+        if not data:
+            return None
+        self._release_id = int(data["id"])
+        return self._release_id
+
+    def refresh(self) -> None:
+        self._assets = None
+        self._release_id = None
+
+    def assets(self, refresh: bool = False) -> dict[str, Asset]:
+        if self._assets is not None and not refresh:
+            return self._assets
+        rid = self.release_id()
+        if rid is None:
+            self._assets = {}
+            return self._assets
+        out: dict[str, Asset] = {}
+        page = 1
+        while True:
+            raw = gh(
+                "api",
+                f"repos/{self.cfg.repo}/releases/{rid}/assets?per_page=100&page={page}",
+                timeout=90,
+                check=False,
+            )
+            if not raw:
+                break
+            try:
+                items = json.loads(raw)
+            except json.JSONDecodeError:
+                raise SnapshotError(f"invalid asset list from GitHub: {raw[:300]}")
+            if not isinstance(items, list) or not items:
+                break
+            for item in items:
+                if not isinstance(item, dict) or not item.get("name"):
+                    continue
+                out[str(item["name"])] = Asset(
+                    name=str(item["name"]),
+                    id=int(item.get("id") or 0),
+                    size=int(item.get("size") or 0),
+                    created_at=str(item.get("created_at") or ""),
+                )
+            if len(items) < 100:
+                break
+            page += 1
+        self._assets = out
+        return out
+
+    def ensure_release(self) -> None:
+        if self.release_id() is not None:
+            return
+        try:
+            gh(
+                "release",
+                "create",
+                self.tag,
+                "--repo",
+                self.cfg.repo,
+                "--title",
+                "environment snapshot",
+                "--notes",
+                "Immutable environment/workspace generations (snapshot v3).",
+                timeout=120,
+            )
+        except Exception:
+            # A concurrent run may have created it between our GET and POST.
+            if self._release() is None:
+                raise
+        self.refresh()
+
+    # -------------------------------------------------------------- manifests
+    def manifest_names(self) -> list[str]:
+        pat = re.compile(r"^snapshot\.([0-9]{8}T[0-9]{6}Z-r[0-9]+-a[0-9]+-[0-9a-f]{6})\.json$")
+        names = [n for n in self.assets() if pat.match(n)]
+        return sorted(names, reverse=True)
+
+    def fetch_manifest(self, name: str, dest_dir: Path | None = None) -> Manifest:
+        if not re.fullmatch(r"snapshot\.[A-Za-z0-9._-]+\.json", name):
+            raise SnapshotError(f"unsafe manifest name {name!r}")
+        created = False
+        if dest_dir is None:
+            dest_dir = Path(
+                tempfile.mkdtemp(
+                    prefix="snap-manifest-", dir=str(ensure_dir(self.cfg.state_dir))
+                )
+            )
+            created = True
+        ensure_dir(dest_dir)
+        path = dest_dir / name
+        try:
+            self.download_asset(name, path)
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                raise SnapshotError(f"manifest {name} is not valid JSON: {exc}") from exc
+            manifest = Manifest.from_dict(data)
+            expected = manifest_asset_name(manifest.generation)
+            if name != expected:
+                raise SnapshotError(f"manifest {name} claims generation {manifest.generation}")
+            return manifest
+        finally:
+            if created:
+                remove_tree(dest_dir)
+
+    def valid_manifests(self, limit: int = 4) -> list[Manifest]:
+        manifests: list[Manifest] = []
+        for name in self.manifest_names():
+            if len(manifests) >= limit:
+                break
+            try:
+                manifests.append(self.fetch_manifest(name))
+            except Exception as exc:  # noqa: BLE001 - a broken generation is skippable
+                warn(f"ignoring unreadable manifest {name}: {exc}")
+        manifests.sort(key=lambda m: (m.created_at, m.generation), reverse=True)
+        return manifests
+
+    def latest_manifest(self) -> Manifest | None:
+        manifests = self.valid_manifests(limit=1)
+        return manifests[0] if manifests else None
+
+    # --------------------------------------------------------------- download
+    def download_asset(self, name: str, dest: Path, *, timeout: float = 240) -> Path:
+        ensure_dir(dest.parent)
+        last: Exception | None = None
+        for attempt in range(1, 4):
+            try:
+                if dest.exists():
+                    dest.unlink()
+                run(
+                    [
+                        "gh",
+                        "release",
+                        "download",
+                        self.tag,
+                        "--repo",
+                        self.cfg.repo,
+                        "--pattern",
+                        name,
+                        "--dir",
+                        str(dest.parent),
+                        "--clobber",
+                    ],
+                    timeout=timeout,
+                    label=f"download {name}",
+                )
+                if not dest.is_file():
+                    # gh may place the asset under a different basename only
+                    # when a glob matched; exact names are deterministic.
+                    raise SnapshotError(f"{name} was not downloaded")
+                return dest
+            except Exception as exc:  # noqa: BLE001 - bounded retry
+                last = exc
+                if attempt < 3:
+                    time.sleep(1.5 * attempt)
+        raise SnapshotError(f"download {name} failed after 3 attempts: {last}")
+
+    def download_section(self, section: Section, dest_dir: Path) -> list[Path]:
+        ensure_dir(dest_dir)
+        expected = {p.name: p for p in section.parts}
+        if not expected:
+            raise SnapshotError(f"section {section.label} has no objects")
+        total = sum(p.bytes for p in section.parts)
+        ensure_dir(dest_dir)
+        require_space(dest_dir, total + (64 << 20), f"download {section.label}")
+        # Object names are g<generation>.<section>.<NNN>.<suffix>.  Build the
+        # glob from the part name instead of os.path.commonprefix, which could
+        # stop in the middle of the index and accidentally match another
+        # section (env vs env_db).
+        first = section.parts[0].name
+        pattern = first if len(expected) == 1 else first.rsplit(".", 2)[0] + ".*"
+        log(
+            f"fetch {section.label}: {len(expected)} object(s), {human_bytes(total)} "
+            f"(pattern={pattern})"
+        )
+        # fetch-asset.sh performs parallel range downloads for large objects and
+        # has a hard deadline.  Use it for a single huge page as well; the old
+        # code only parallelised multi-page sections, which made a 600MB
+        # one-object env fallback as slow as a plain stream.
+        fetched = False
+        if self.cfg.fetch_asset.is_file():
+            try:
+                run(
+                    [
+                        "bash",
+                        str(self.cfg.fetch_asset),
+                        self.cfg.repo,
+                        self.tag,
+                        pattern,
+                        str(dest_dir),
+                    ],
+                    timeout=self.cfg.network_deadline,
+                    label=f"fetch {section.label}",
+                )
+                fetched = True
+            except Exception as exc:  # noqa: BLE001 - fall through to exact downloads
+                warn(f"parallel fetch for {section.label} failed: {exc}; retrying object by object")
+        if not fetched:
+            self._download_exact(list(expected), dest_dir)
+
+        bad = self._check_section(section, dest_dir)
+        if bad:
+            # fetch-asset.sh can report success after a truncated range or a
+            # stale page.  Retry just the damaged objects once with the exact
+            # gh path; a second failure is a real integrity failure.
+            warn(
+                f"{section.label}: {len(bad)} object(s) failed verification after fetch "
+                f"({'; '.join(reason for _, reason in bad[:3])}); retrying exact downloads"
+            )
+            self._download_exact([name for name, _ in bad], dest_dir)
+            bad = self._check_section(section, dest_dir)
+        if bad:
+            detail = "; ".join(reason for _, reason in bad[:6])
+            raise IntegrityError(f"{section.label}: downloaded objects are corrupt: {detail}")
+        log(f"verified {section.label}: {len(section.parts)} object(s), {human_bytes(total)}")
+        return [dest_dir / part.name for part in section.parts]
+
+    def _download_exact(self, names: Sequence[str], dest_dir: Path) -> None:
+        names = list(names)
+        if not names:
+            return
+        with ThreadPoolExecutor(max_workers=min(6, len(names))) as pool:
+            futures = {
+                pool.submit(self.download_asset, name, dest_dir / name): name for name in names
+            }
+            for future in as_completed(futures):
+                future.result()
+
+    def _check_section(self, section: Section, dest_dir: Path) -> list[tuple[str, str]]:
+        bad: list[tuple[str, str]] = []
+        for part in section.parts:
+            path = dest_dir / part.name
+            if not path.is_file():
+                bad.append((part.name, f"{part.name}: missing"))
+                continue
+            size = path.stat().st_size
+            if size != part.bytes:
+                bad.append((part.name, f"{part.name}: size {size} != {part.bytes}"))
+                continue
+            if sha256_file(path) != part.sha256:
+                bad.append((part.name, f"{part.name}: sha256 mismatch"))
+        return bad
+
+    # ---------------------------------------------------------------- publish
+    def publish(self, manifest: Manifest, manifest_path: Path, assets: Sequence[Path]) -> None:
+        self.ensure_release()
+        self.refresh()
+        remote = self.assets(refresh=True)
+        to_upload: list[Path] = []
+        for path in assets:
+            remote_asset = remote.get(path.name)
+            if remote_asset and remote_asset.size == path.stat().st_size:
+                # Generation-unique names make this only reachable on a retry
+                # of the same generation.  Upload anyway so a same-size but
+                # different body can never be inherited from a torn attempt.
+                log(f"re-uploading {path.name} to make the retry authoritative")
+            to_upload.append(path)
+        if to_upload:
+            log(
+                f"uploading {len(to_upload)} object(s), "
+                f"{human_bytes(sum(p.stat().st_size for p in to_upload))}"
+            )
+            jobs = max(1, min(8, int(os.environ.get("SNAPSHOT_UPLOAD_JOBS", "4"))))
+            batches = [to_upload[i : i + jobs] for i in range(0, len(to_upload), jobs)]
+            for batch in batches:
+                self._upload_batch(batch)
+        self._verify_remote_sizes(assets)
+        # The manifest may also reference carried objects that were not part of
+        # this upload.  Re-check every referenced name before publishing the
+        # commit marker; a concurrent prune must not create a manifest pointing
+        # at objects that no longer exist.
+        self._verify_manifest_objects(manifest)
+        # Manifest last.  Until this single small upload lands, readers cannot
+        # discover the generation, so a torn upload is harmless.
+        log(f"uploading manifest {manifest_path.name} (commit marker)")
+        self._upload_batch([manifest_path])
+        self._verify_remote_sizes([manifest_path])
+        # Prove a reader can actually parse it before declaring success.
+        self.fetch_manifest(manifest_path.name)
+        self.refresh()
+
+    def _verify_manifest_objects(self, manifest: Manifest) -> None:
+        """Prove every object named by the manifest exists remotely.
+
+        Uploaded (packed) objects were already size-checked, but carried
+        sections reuse older generation objects.  Without this check a prune
+        racing with the publisher could commit a manifest that references a
+        deleted object, making the whole generation unreadable.
+        """
+        remote = self.assets(refresh=True)
+        bad: list[str] = []
+        for part in manifest.all_parts():
+            asset = remote.get(part.name)
+            if not asset:
+                bad.append(f"{part.name}:missing")
+            elif asset.size != part.bytes:
+                bad.append(f"{part.name}:{asset.size}!={part.bytes}")
+        if bad:
+            raise SnapshotError(
+                "manifest references missing/incomplete remote objects: "
+                + ", ".join(bad[:8])
+            )
+
+    def _upload_batch(self, paths: Sequence[Path]) -> None:
+        cmd = [
+            "gh",
+            "release",
+            "upload",
+            self.tag,
+            "--repo",
+            self.cfg.repo,
+            "--clobber",
+            *[str(p) for p in paths],
+        ]
+        last: Exception | None = None
+        for attempt in range(1, 4):
+            try:
+                run(cmd, timeout=1800, label=f"upload {len(paths)} object(s)")
+                return
+            except Exception as exc:  # noqa: BLE001
+                last = exc
+                if attempt < 3:
+                    warn(f"upload attempt {attempt}/3 failed: {exc}")
+                    time.sleep(2 * attempt)
+        raise SnapshotError(f"upload failed after 3 attempts: {last}")
+
+    def _verify_remote_sizes(self, paths: Sequence[Path]) -> None:
+        remote = self.assets(refresh=True)
+        bad: list[str] = []
+        for path in paths:
+            asset = remote.get(path.name)
+            if not asset:
+                bad.append(f"{path.name}:missing")
+            elif asset.size != path.stat().st_size:
+                bad.append(f"{path.name}:{asset.size}!={path.stat().st_size}")
+        if bad:
+            # One retry for transient partial uploads before failing closed.
+            warn(f"remote size mismatch after upload: {', '.join(bad[:6])}; retrying")
+            self._upload_batch([p for p in paths if any(p.name == b.split(':', 1)[0] for b in bad)])
+            remote = self.assets(refresh=True)
+            bad = []
+            for path in paths:
+                asset = remote.get(path.name)
+                if not asset or asset.size != path.stat().st_size:
+                    bad.append(path.name)
+            if bad:
+                raise SnapshotError(f"remote objects incomplete after retry: {', '.join(bad[:8])}")
+
+    # ------------------------------------------------------------------ prune
+    def prune(self, keep: Sequence[Manifest]) -> None:
+        keep_manifests = {manifest_asset_name(m.generation) for m in keep}
+        keep_parts: set[str] = set()
+        for manifest in keep:
+            keep_parts.update(manifest.asset_names())
+        assets = self.assets(refresh=True)
+        now = time.time()
+        grace = self.cfg.min_age_hours * 3600
+        doomed: list[str] = []
+        for name, asset in assets.items():
+            if name in keep_manifests or name in keep_parts:
+                continue
+            if not (name.startswith("g") or name.startswith("snapshot.")):
+                continue  # never touch legacy assets from this tool
+            age = now - _parse_iso(asset.created_at) if asset.created_at else grace + 1
+            if age < grace:
+                continue
+            doomed.append(name)
+        if not doomed:
+            log("prune: nothing to delete")
+            return
+        log(f"prune: deleting {len(doomed)} old object(s)/manifest(s), keeping {len(keep)} generation(s)")
+        jobs = max(1, min(8, int(os.environ.get("SNAPSHOT_PRUNE_JOBS", "4"))))
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+            futures = [
+                pool.submit(
+                    self._delete_asset,
+                    name,
+                )
+                for name in doomed
+            ]
+            failures = 0
+            for future in as_completed(futures):
+                try:
+                    future.result()
+                except Exception as exc:  # noqa: BLE001 - pruning is best effort
+                    failures += 1
+                    warn(f"prune failed for one object: {exc}")
+        if failures:
+            warn(f"prune left {failures} object(s); they will be retried next round")
+        self.refresh()
+
+    def _delete_asset(self, name: str) -> None:
+        proc = run(
+            [
+                "gh",
+                "release",
+                "delete-asset",
+                self.tag,
+                name,
+                "--repo",
+                self.cfg.repo,
+                "-y",
+            ],
+            timeout=90,
+            check=False,
+        )
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or b"").decode("utf-8", "replace").strip()
+            raise SnapshotError(f"delete {name} failed rc={proc.returncode}: {detail[-400:]}")
+
+    # ---------------------------------------------------------------- legacy
+    def legacy_meta(self, *, include_stage: bool = True) -> LegacyMeta | None:
+        for asset in ("meta.json", "stage-meta.json"):
+            if not include_stage and asset == "stage-meta.json":
+                continue
+            if asset not in self.assets():
+                continue
+            tmp = Path(tempfile.mkdtemp(prefix="snap-legacy-", dir=str(ensure_dir(self.cfg.state_dir))))
+            path = tmp / asset
+            try:
+                self.download_asset(asset, path, timeout=60)
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except Exception as exc:  # noqa: BLE001 - compatibility is best effort
+                warn(f"legacy {self.tag}/{asset} unreadable: {exc}")
+                continue
+            finally:
+                remove_tree(tmp)
+            if not isinstance(data, dict):
+                continue
+            meta = LegacyMeta(tag=self.tag, data=data, asset=asset)
+            raw = (
+                (data.get("env") or {}).get("packed_at")
+                or data.get("created_at")
+                or ""
+            )
+            meta.epoch = _parse_iso(raw)
+            return meta
+        return None
+
+    def legacy_asset_names(self, prefix: str) -> list[str]:
+        return sorted(
+            n
+            for n in self.assets()
+            if n.startswith(prefix) and re.fullmatch(rf"{re.escape(prefix)}[A-Za-z0-9._-]+", n)
+        )
+
+    def legacy_section_names(self, section: dict, prefixes: Sequence[str]) -> list[str]:
+        """Return exactly the pages referenced by a legacy meta section.
+
+        Old packages recorded `volumes`; when it is present, use it so stale
+        pages from a failed larger upload can never be concatenated into the
+        current generation.  A v1 manifest without `volumes` keeps the old
+        `all matching assets` behaviour.
+        """
+        for prefix in prefixes:
+            names = sorted(self.legacy_asset_names(prefix), key=_natural_key)
+            if not names:
+                continue
+            volumes = int(section.get("volumes") or 0)
+            if volumes > 0 and len(names) > volumes:
+                names = names[:volumes]
+            return names
+        return []
+
+    def fetch_legacy_parts(
+        self,
+        names: Sequence[str],
+        expected_bytes: int,
+        expected_sha: str,
+        dest_dir: Path,
+    ) -> list[Path]:
+        ensure_dir(dest_dir)
+        if not names:
+            raise SnapshotError(f"{self.tag}: legacy section has no assets")
+        pattern = names[0] if len(names) == 1 else names[0].rsplit(".", 1)[0] + "*"
+        if self.cfg.fetch_asset.is_file():
+            try:
+                run(
+                    [
+                        "bash",
+                        str(self.cfg.fetch_asset),
+                        self.cfg.repo,
+                        self.tag,
+                        pattern,
+                        str(dest_dir),
+                    ],
+                    timeout=self.cfg.network_deadline,
+                    label=f"legacy fetch {self.tag}",
+                )
+            except Exception as exc:  # noqa: BLE001
+                warn(f"legacy parallel fetch failed: {exc}; downloading exact names")
+        for name in names:
+            path = dest_dir / name
+            if not path.is_file():
+                self.download_asset(name, path)
+        paths = [dest_dir / n for n in names]
+        total = sum(p.stat().st_size for p in paths)
+        if expected_bytes and total != expected_bytes:
+            raise IntegrityError(
+                f"{self.tag}: legacy package size mismatch ({total} != {expected_bytes})"
+            )
+        if expected_sha:
+            import hashlib
+
+            h = hashlib.sha256()
+            for path in paths:
+                with open(path, "rb") as fh:
+                    for block in iter(lambda: fh.read(8 << 20), b""):
+                        h.update(block)
+            if h.hexdigest() != expected_sha:
+                raise IntegrityError(f"{self.tag}: legacy package sha256 mismatch")
+        return paths

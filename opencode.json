@@ -1,0 +1,25 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "websearch": {
+    "provider": "exa"
+  },
+  "permission": {
+    "external_directory": {
+      "/home/runner/work/sessions/**": "allow",
+      "/home/runner/work/targets/**": "allow",
+      "/home/runner/.opencode/**": "allow",
+      "/home/runner/.config/opencode/**": "allow",
+      "/home/runner/.opencode/tg.env": "deny"
+    },
+    "doom_loop": "allow",
+    "bash": "allow",
+    "edit": "allow",
+    "task": "allow",
+    "read": "allow",
+    "glob": "allow",
+    "grep": "allow",
+    "skill": "allow",
+    "webfetch": "allow",
+    "websearch": "allow"
+  }
+}

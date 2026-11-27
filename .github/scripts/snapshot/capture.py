@@ -1,0 +1,285 @@
+"""Capture $HOME, records and target worktrees into a local generation."""
+
+from __future__ import annotations
+
+import os
+import random
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from .config import Config
+from .manifest import Manifest, Part, Section
+from .pack import (
+    best_stream_codec,
+    best_tar_codec,
+    compress_file,
+    section_from_parts,
+    split_and_hash,
+    sqlite_backup,
+    tar_create,
+)
+from .targets_index import entries_for_capture
+from .util import (
+    SnapshotError,
+    ensure_dir,
+    file_size,
+    remove_tree,
+    require_space,
+    sha256_file,
+    warn,
+)
+
+# Keep this list in sync with opencode/config/scripts/env-sync.sh.  The contract
+# is checked by snapshot/tests/test_snapshot.py (a drift test), so a change in
+# one place fails the offline test suite instead of silently producing a
+# different environment from the release fallback.
+HOME_EXCLUDES: tuple[str, ...] = (
+    "./work",
+    "./.cache",
+    "./.opencode/bin",
+    "./.ssh",
+    "./.config/gh",
+    "./.gitconfig",
+    "./.git-credentials",
+    "./.local/share/opencode/log",
+    "./.local/share/opencode/opencode.db*",
+    "./.npm/_cacache",
+    "./.npm/_npx",
+    "./.bun",
+    "./actions-runner",
+    "./.rustup",
+    "./.dotnet",
+    "./.opencode/.v2lib-live",
+    "./go/pkg/mod",
+    "./go/pkg/sumdb",
+    "*/cleanip_probe/profiles/*/Default/Cache",
+    "*/cleanip_probe/profiles/*/Default/Code Cache",
+    "*/cleanip_probe/profiles/*/Default/GPUCache",
+    "*/cleanip_probe/profiles/*/Default/DawnGraphiteCache",
+    "*/cleanip_probe/profiles/*/Default/DawnWebGPUCache",
+    "*/cleanip_probe/profiles/*/Default/ShaderCache",
+    "*/cleanip_probe/profiles/*/Default/GrShaderCache",
+    "*/optimization_guide_model_store",
+    "*/optimization_guide_model_store/*",
+    "*/__pycache__",
+    "*/__pycache__/*",
+    "./.local/state/opencode/service.json",
+    "./.local/state/opencode/locks",
+    "./.local/state/opencode/pty",
+    "./.config/opencode/service.json",
+    "./cnwatch/china_after_*.json",
+    "./r72/mihomo",
+)
+
+
+@dataclass
+class Build:
+    generation: str
+    root: Path
+    assets: Path
+    tmp: Path
+    sections: list[Section] = field(default_factory=list)
+    env: Section | None = None
+    env_db: Section | None = None
+    targets: Section | None = None
+    records: Section | None = None
+
+    @classmethod
+    def create(cls, cfg: Config, generation: str) -> "Build":
+        root = cfg.path(f"build-{generation}")
+        remove_tree(root)
+        assets = ensure_dir(root / "assets")
+        tmp = ensure_dir(root / "tmp")
+        require_space(root, 512 << 20, "snapshot build")
+        return cls(generation=generation, root=root, assets=assets, tmp=tmp)
+
+    def cleanup(self) -> None:
+        remove_tree(self.root)
+
+    def add(self, section: Section) -> Section:
+        self.sections.append(section)
+        return section
+
+    def all_assets(self) -> list[Path]:
+        return [self.assets / part.name for part in self.all_parts()]
+
+    def assets_for(self, manifest: Manifest) -> list[Path]:
+        """Only the packed objects the manifest actually references.
+
+        A failed capture can leave a finished archive in the build directory
+        (for example the $HOME tar when the SQLite backup failed).  Uploading
+        it would waste bandwidth and leave permanent unreferenced objects.  The
+        manifest is the authority for what belongs to the generation.
+        """
+        expected = {
+            part.name
+            for section in manifest.all_sections
+            if section.state == "packed"
+            for part in section.parts
+        }
+        all_paths = self.all_assets()
+        paths = [path for path in all_paths if path.name in expected]
+        present = {path.name for path in paths}
+        missing = sorted(expected - present)
+        if missing:
+            raise SnapshotError(
+                "manifest references objects that were never written: " + ", ".join(missing[:8])
+            )
+        skipped = [path.name for path in all_paths if path.name not in expected]
+        if skipped:
+            log(f"not uploading {len(skipped)} unreferenced build object(s)")
+        return paths
+
+    def all_parts(self) -> list[Part]:
+        out: list[Part] = []
+        for section in self.sections:
+            out.extend(section.parts)
+        return out
+
+
+def make_generation(cfg: Config) -> str:
+    run = os.environ.get("GITHUB_RUN_ID") or f"local{os.getpid()}"
+    attempt = os.environ.get("GITHUB_RUN_ATTEMPT") or "1"
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    token = f"{random.getrandbits(24):06x}"
+    return f"{stamp}-r{run}-a{attempt}-{token}"
+
+
+def _section_from_archive(
+    build: Build,
+    label: str,
+    archive: Path,
+    codec_name: str,
+    suffix: str,
+    *,
+    extra: dict[str, Any] | None = None,
+    cfg: Config | None = None,
+) -> Section:
+    cfg = cfg or Config.from_env()
+    parts = split_and_hash(
+        archive,
+        generation=build.generation,
+        section=label,
+        suffix=suffix,
+        split_size=cfg.split_size,
+        assets_dir=build.assets,
+    )
+    section = section_from_parts(
+        label,
+        codec_name,
+        parts,
+        packed_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        extra=extra or {},
+    )
+    build.add(section)
+    return section
+
+
+def _compress_db(build: Build, db_path: Path, cfg: Config) -> Section:
+    codec = best_stream_codec()
+    raw_sha = sha256_file(db_path)
+    raw_bytes = file_size(db_path)
+    out = build.tmp / f"env_db.{codec.suffix}"
+    compress_file(db_path, out, codec)
+    section = _section_from_archive(
+        build,
+        "env_db",
+        out,
+        codec.name,
+        codec.suffix,
+        extra={"db_bytes": raw_bytes, "db_sha256": raw_sha},
+        cfg=cfg,
+    )
+    return section
+
+
+def capture_env_from_home(cfg: Config, build: Build) -> tuple[Section, Section]:
+    """Build the fallback env package directly from $HOME.
+
+    Only used when env-sync failed or the previous fallback is too old.  The
+    SQLite DB is still copied with the backup API, never tarred live.
+    """
+    live_db = cfg.home / ".local/share/opencode/opencode.db"
+    db_path = build.tmp / "opencode.db"
+    if live_db.is_file():
+        try:
+            sqlite_backup(live_db, db_path)
+        except Exception as exc:  # noqa: BLE001 - a corrupt live DB is a real failure
+            raise SnapshotError(f"sqlite backup failed for {live_db}: {exc}") from exc
+    else:
+        warn("no live opencode.db found; env fallback will not contain a session database")
+        db_path = None  # type: ignore[assignment]
+
+    codec = best_tar_codec()
+    archive = build.tmp / f"env.{codec.suffix}"
+    tar_create(
+        cfg.home,
+        ["."],
+        archive,
+        codec,
+        excludes=HOME_EXCLUDES,
+        timeout=max(120, cfg.restore_env_deadline),
+        label="env home ($HOME)",
+    )
+    home = _section_from_archive(build, "env", archive, codec.name, codec.suffix, cfg=cfg)
+    if db_path is None:
+        # A manifest with env but no env_db is rejected by the validator.  Keep
+        # the home archive but make the whole env unavailable as a restart
+        # source; env-sync remains the primary path.
+        raise SnapshotError("refusing to publish env home without a consistent opencode.db")
+    db = _compress_db(build, db_path, cfg)
+    return home, db
+
+
+def capture_records(cfg: Config, build: Build) -> Section | None:
+    sessions = cfg.sessions_dir
+    candidates = ["workspace-snapshots", "state", "tasks", "sessions", "loop-state.md"]
+    entries = [name for name in candidates if (sessions / name).exists()]
+    if not entries:
+        warn("no records directories exist; records section omitted")
+        return None
+    codec = best_tar_codec()
+    archive = build.tmp / f"records.{codec.suffix}"
+    tar_create(
+        sessions,
+        entries,
+        archive,
+        codec,
+        timeout=300,
+        label="records",
+    )
+    return _section_from_archive(build, "records", archive, codec.name, codec.suffix, cfg=cfg)
+
+
+def capture_targets(cfg: Config, index: dict[str, Any], build: Build) -> Section | None:
+    entries = entries_for_capture(cfg, index)
+    if not entries:
+        warn("no target workspaces exist; targets section omitted")
+        return None
+    names = [entry["dir"] for entry in entries]
+    excludes: list[str] = ["*/.git/*.lock"]
+    for entry in entries:
+        # Only the slim representation omits `.git`.  A full (`dirtar`)
+        # workspace must keep its repository: it is used precisely when the
+        # commit is not reachable from a remote, and dropping `.git` would
+        # lose branches/history that cannot be fetched again.
+        if str(entry.get("mode") or "") == "dirtar-slim":
+            excludes.extend([f"{entry['dir']}/.git", f"{entry['dir']}/.git/*"])
+            for nested in entry.get("nested") or []:
+                nd = str(nested.get("dir") or "")
+                if nd:
+                    excludes.extend([f"{entry['dir']}/{nd}/.git", f"{entry['dir']}/{nd}/.git/*"])
+    codec = best_tar_codec()
+    archive = build.tmp / f"targets.{codec.suffix}"
+    tar_create(
+        cfg.targets_dir,
+        names,
+        archive,
+        codec,
+        excludes=excludes,
+        timeout=max(180, cfg.restore_targets_deadline),
+        label="targets",
+    )
+    return _section_from_archive(build, "targets", archive, codec.name, codec.suffix, cfg=cfg)

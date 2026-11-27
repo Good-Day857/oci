@@ -1,0 +1,964 @@
+#!/usr/bin/env bash
+# R2631 (operator: "ci日志的格式很混乱"): moved out of iterate.yml.
+# GitHub Actions echoes every inline `run:` block into the job log; these six
+# blocks alone were most of a round's log. Keeping the logic in a file makes the
+# log show only real output. Behavior is unchanged: the step invokes
+# `bash -e <file>`, matching the previous default shell.
+set +e
+# R2792（run 44247706098：`run-opencode.sh: line 388: syntax error`）：本轮启动后
+# 仓库里的本脚本被后续提交改写，bash 仍按旧字节偏移继续读 → 把新文件读到一半就
+# 语法错误。这里在启动时把整个 scripts 目录复制到 runner 临时目录，并 exec 副本；
+# 之后无论仓库文件怎么改，本 run 都只读自己启动时的那份快照。
+# 用脚本专属变量，避免子进程误跳过自己的快照（egress-watch 有独立的守卫）。
+if [ -z "${RUN_OPENCODE_SNAPSHOT:-}" ]; then
+  _ro_src="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  _ro_root="${RUNNER_TEMP:-/tmp/opencode}"
+  mkdir -p "$_ro_root"
+  _ro_snap="$(mktemp -d "$_ro_root/ci-script-snapshot.XXXXXX")" || exit 125
+  cp -a "$_ro_src/." "$_ro_snap/" || exit 125
+  export RUN_OPENCODE_SNAPSHOT="$_ro_snap"
+  exec bash "$_ro_snap/run-opencode.sh" "$@"
+fi
+# R2631 (operator: "ci日志的格式很混乱"): shared formatting helpers for
+# the post-run diagnostics. Sections keep the evidence scannable;
+# clip bounds TUI/stack-trace lines that would otherwise wrap.
+section() { printf '\n== %s ==\n' "$*"; }
+clip() { cut -c1-240; }
+# R2661/R2668（运营者：「检查 CI 有没有泄露消息内容/敏感信息」）：这个仓库是
+# **public**，Actions 日志人人可见。插件 error/warn 行可能带
+# text=/excerpt=/prompt=（消息正文），这里在打印前统一打码；同时兜住
+# Telegram token / Bearer 凭据形状的意外拼接，并把完整 ses_/msg_ id 截成
+# 前 8 位（保留关联性，不能用于回查私有会话）。
+redact() {
+  sed -E \
+    -e 's/(^|[[:space:]])(text|excerpt|content|prompt|userText|message)=("[^"]*"|[^[:space:]]+)/\1\2=<redacted>/g' \
+    -e 's#(/bot)[0-9]{8,10}:[A-Za-z0-9_-]{30,}#\1<telegram-token>#g' \
+    -e 's/(^|[^0-9A-Za-z_])[0-9]{8,10}:[A-Za-z0-9_-]{30,}/\1<telegram-token>/g' \
+    -e 's/(^|[^0-9A-Za-z_])bot[0-9]{8,10}:[A-Za-z0-9_-]{30,}/\1bot<telegram-token>/g' \
+    -e 's/(Bearer[[:space:]]+)[A-Za-z0-9._-]+/\1<redacted>/g' \
+    -e 's/(ses_[A-Za-z0-9_-]{4})[A-Za-z0-9_-]+/\1…/g' \
+    -e 's/(msg_[A-Za-z0-9_-]{4})[A-Za-z0-9_-]+/\1…/g'
+}
+# R2668: public Actions logs are world-readable. Every diagnostic line goes
+# through redact() before it reaches stdout; keep the helper for plain echoes
+# that are not already piped through a grep/tail chain.
+say() { printf '%s\n' "$*" | redact; }
+# R2576 (D9): stamp the OpenCode phase so the snapshot step can report
+# the real non-opencode wall time (setup + post-run) instead of only
+# the setup half. OPENCODE_START_T0 is the boundary between the two.
+# R2884: a hot egress switch re-execs this script inside the same CI run;
+# the stamp must describe the CI run, not the last process restart.
+if [ "${RUN_OPENCODE_HOT_ATTEMPT:-0}" = "0" ]; then
+  echo "OPENCODE_START_T0=$(date +%s)" >> "$GITHUB_ENV"
+fi
+RUN_LOG="$RUNNER_TEMP/opencode-run.log"
+EGRESS_DIR="${EGRESS_STATE_DIR:-$RUNNER_TEMP/egress}"
+export EGRESS_STATE_DIR="$EGRESS_DIR"
+export EGRESS_LOCAL_PORT="${EGRESS_LOCAL_PORT:-8089}"
+mkdir -p "$EGRESS_DIR"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROXY_PID=""
+WATCH_PID=""
+HOT_RELOAD_PID=""
+# R2884: the repo->live hot-reload watcher is independent of the OpenCode
+# process; adopt it across a hot restart instead of starting a second one.
+if [ -n "${EGRESS_HOT_RELOAD_PID:-}" ] && kill -0 "$EGRESS_HOT_RELOAD_PID" 2>/dev/null; then
+  HOT_RELOAD_PID="$EGRESS_HOT_RELOAD_PID"
+fi
+PROXY_READY=0
+cleanup_egress() {
+  # R2824: stop the repo->live hot-reload watcher before the egress helpers;
+  # no more code edits can arrive after OpenCode exits.
+  if [ -n "${HOT_RELOAD_PID:-}" ]; then
+    kill "$HOT_RELOAD_PID" 2>/dev/null
+    wait "$HOT_RELOAD_PID" 2>/dev/null
+  fi
+  if [ -n "$WATCH_PID" ]; then
+    kill "$WATCH_PID" 2>/dev/null
+    wait "$WATCH_PID" 2>/dev/null
+  fi
+  if [ -n "$PROXY_PID" ]; then
+    kill "$PROXY_PID" 2>/dev/null
+    wait "$PROXY_PID" 2>/dev/null
+  fi
+}
+trap cleanup_egress EXIT
+# R2575 (D8): the old `else` branch treated a missing handoff as
+# "direct connection" and started OpenCode with no proxy at all. Since
+# selection always writes the handoff before this step, absence means
+# selection/handoff failed: end the round instead of silently burning
+# the runner IP's quota.
+if [ ! -s "$RUNNER_TEMP/exit-proxy.env" ]; then
+  echo "::error::egress handoff $RUNNER_TEMP/exit-proxy.env is missing; refusing to start OpenCode without a verified egress (no direct fallback)"
+  exit 1
+fi
+# R2575 (D8): the watcher proves provider=selected using this state
+# file; if it is missing the startup path check is skipped entirely.
+if [ ! -s "$HOME/.config/opencode/exit-proxy.json" ]; then
+  echo "::error::egress state $HOME/.config/opencode/exit-proxy.json is missing; refusing to start OpenCode without a verifiable egress (no direct fallback)"
+  exit 1
+fi
+set -a
+# shellcheck disable=SC1091
+. "$RUNNER_TEMP/exit-proxy.env"
+set +a
+if [ -z "${HTTPS_PROXY:-}" ] || [ -z "${HTTP_PROXY:-}" ]; then
+  echo "::error::egress handoff $RUNNER_TEMP/exit-proxy.env is incomplete (HTTP(S)_PROXY unset); refusing to start OpenCode without a verified egress (no direct fallback)"
+  exit 1
+fi
+if [ ! -s "$EGRESS_DIR/upstream" ]; then
+  echo "::error::egress upstream $EGRESS_DIR/upstream is missing; refusing to start OpenCode without a verified egress (no direct fallback)"
+  exit 1
+fi
+proxy_healthy() {
+  curl -sS -m 4 -x "http://127.0.0.1:${EGRESS_LOCAL_PORT}" \
+    -o /dev/null https://opencode.ai/cdn-cgi/trace 2>/dev/null
+}
+start_proxy() {
+  python3 "$SCRIPT_DIR/egress-proxy.py" \
+    > "$EGRESS_DIR/proxy.log" 2>&1 &
+  PROXY_PID=$!
+  for _ in $(seq 1 12); do
+    if ! kill -0 "$PROXY_PID" 2>/dev/null; then break; fi
+    if proxy_healthy; then
+      PROXY_READY=1
+      return 0
+    fi
+    sleep 0.25
+  done
+  return 1
+}
+# R2884: on a hot restart the proxy (and its hot-swappable upstream) must
+# survive. Adopt the pid passed by the previous instance instead of starting a
+# second listener on the same port; the upstream file, not the proxy address,
+# is what changes.
+PROXY_PID="${EGRESS_PROXY_PID:-}"
+if [ -n "$PROXY_PID" ] && kill -0 "$PROXY_PID" 2>/dev/null; then
+  echo "egress proxy: adopting pid=$PROXY_PID across hot restart"
+  for _ in $(seq 1 12); do
+    if proxy_healthy; then PROXY_READY=1; break; fi
+    sleep 0.25
+  done
+  if [ "$PROXY_READY" != 1 ]; then
+    echo "::warning::adopted egress proxy pid=$PROXY_PID is not healthy; restarting it"
+    kill "$PROXY_PID" 2>/dev/null || true
+    wait "$PROXY_PID" 2>/dev/null || true
+    PROXY_PID=""
+  fi
+else
+  PROXY_PID=""
+fi
+if [ "$PROXY_READY" != 1 ]; then
+  start_proxy || true
+fi
+if [ "$PROXY_READY" = 1 ]; then
+  export EGRESS_PROXY_PID="$PROXY_PID"
+  # R2884: a previous attempt's watcher was stopped before rotation. The new
+  # watcher must not replay the old attempt's quota lines.
+  if [ "${RUN_OPENCODE_HOT_ATTEMPT:-0}" -gt 0 ] 2>/dev/null; then
+    export EGRESS_WATCH_TAIL_FROM_END=1
+    export EGRESS_WATCH_APPEND=1
+  fi
+  echo "egress proxy: ${HTTPS_PROXY:-none} kind=$(jq -r '.kind // "?"' "$HOME/.config/opencode/exit-proxy.json" 2>/dev/null) upstream=$(cat "$EGRESS_DIR/upstream" 2>/dev/null || echo '?') egress=$(jq -r '.egress_ip // "?"' "$HOME/.config/opencode/exit-proxy.json" 2>/dev/null)"
+  bash "$SCRIPT_DIR/egress-watch.sh" "$RUN_LOG" \
+    >> "$EGRESS_DIR/watch.log" 2>&1 &
+  WATCH_PID=$!
+  # R2575 (D8): a watcher that dies at startup leaves the round with
+  # no quota/failure monitoring. Its own pre-start rejection is
+  # handled by the stop marker below; any other early exit is fatal.
+  sleep 1
+  if ! kill -0 "$WATCH_PID" 2>/dev/null && [ ! -f "$EGRESS_DIR/stop" ]; then
+    echo "::error::egress watcher exited during startup without a stop marker; refusing to run OpenCode unmonitored"
+    tail -20 "$EGRESS_DIR/watch.log" 2>/dev/null || true
+    exit 1
+  fi
+else
+  # R2567 (operator): a failed local proxy must not silently fall
+  # back to direct; otherwise the run burns the runner IP's quota
+  # while the logs still claim a relay was selected.
+  echo "::error::local egress proxy is not ready (no provider trace through it); refusing direct fallback and ending this run"
+  tail -20 "$EGRESS_DIR/proxy.log" 2>/dev/null || true
+  exit 1
+fi
+# R2755 (operator: "增加一个恢复模式：要求使用干净环境，自动新增一个会话并且临时将
+# 一个bot的会话切换到这个会话，并且注入提示词，要求其修复ci，同时其他会话都不
+# 运行，完成之后也不保存会话").
+# The clean recovery preparation must run before we probe/choose the bound session,
+# because it deliberately clears every front/pinned target and the session DB.
+# It also disables resume-once and the rolling env-sync: recovery is a one-shot
+# clean room and the workflow must not save this session.
+if [ "${CI_RECOVERY:-0}" = "1" ]; then
+  # R2884: clean recovery is a one-shot room; hot switch is disabled for it.
+  # Guard the destructive prep anyway in case a future re-exec slips through.
+  if [ "${RUN_OPENCODE_HOT_ATTEMPT:-0}" = "0" ]; then
+    section "clean recovery prep"
+    bash "$SCRIPT_DIR/prepare-recovery.sh"
+  fi
+  export CI_RESUME_ONCE=0
+  export RESUME_ONCE_SIDS=""
+  export ENV_SYNC_SCRIPT=/nonexistent
+else
+  # R2755: a normal run must never inherit a stale recovery marker (it is not
+  # snapshotted, but a cancelled recovery could leave one in a reused HOME).
+  rm -f "$HOME/.config/opencode/ci-recovery-active.json" \
+        "$HOME/.config/opencode/ci-recovery.json" 2>/dev/null || true
+fi
+# R2618: no default per-round timeout. The old 600s budget killed a
+# healthy, still-working turn every 10 minutes and relayed a new run.
+# 0 = run until OpenCode exits or the egress watcher sees a verified
+# quota 429 (R2620: the first one ends the round); the job-level
+# timeout-minutes: 360 remains the hard safety cap.
+BUDGET="${BUDGET_SECONDS:-0}"
+# ── R2884/R2894: opt-in hot egress switch ────────────────────────────────
+# Hot mode replaces "end this CI round -> relay -> select a new egress" with
+# "rotate the local proxy's upstream -> restart only the OpenCode process in
+# this same CI job". The proxy address, restored workspace and session DB stay
+# alive, so the switch costs seconds instead of the 2-3 minute CI relay.
+#
+# R2894: the operator can toggle it from the Telegram menu. The bridge writes
+# $HOME/.config/opencode/egress-hot-switch.json (snapshotted with HOME across
+# runs). Precedence: menu preference (when the file exists) > repo variable
+# EGRESS_HOT_SWITCH=1 as the initial default > off. This supervisor re-reads
+# the preference at every decision, so a toggle applies to the next 429 or
+# manual /proxy next in the same run. EGRESS_HOT_SWITCH_RAW preserves the repo
+# variable across `exec` restarts so a menu "off" is not undone by re-exec.
+# Ownership: only this supervisor rotates. egress-watch.sh still only writes
+# the stop marker; the bridge only writes a manual request file.
+HOT_SWITCH_ENV_RAW="${EGRESS_HOT_SWITCH_RAW:-${EGRESS_HOT_SWITCH:-}}"
+export EGRESS_HOT_SWITCH_RAW="$HOT_SWITCH_ENV_RAW"
+HOT_SWITCH_ENV_ON=0
+case "$HOT_SWITCH_ENV_RAW" in
+  1|true|TRUE|yes|YES|on|ON) HOT_SWITCH_ENV_ON=1 ;;
+esac
+HOT_SWITCH_PREF="$HOME/.config/opencode/egress-hot-switch.json"
+# A present preference file is authoritative even when it says "off": the menu
+# must be able to override EGRESS_HOT_SWITCH=1. Missing/corrupt = no preference.
+hot_switch_pref_mode() {
+  [ -s "$HOT_SWITCH_PREF" ] || { echo "none"; return 0; }
+  if grep -qE '"mode"[[:space:]]*:[[:space:]]*"on"' "$HOT_SWITCH_PREF" 2>/dev/null; then
+    echo "on"
+  elif grep -qE '"mode"[[:space:]]*:[[:space:]]*"off"' "$HOT_SWITCH_PREF" 2>/dev/null; then
+    echo "off"
+  else
+    echo "none"
+  fi
+}
+# Clean recovery and explicit per-round budgets are one-shot boundaries; do not
+# extend them with in-run restarts.
+HOT_SWITCH_HARD_OFF=0
+if [ "${CI_RECOVERY:-0}" = "1" ]; then HOT_SWITCH_HARD_OFF=1; fi
+if [ "${BUDGET:-0}" -gt 0 ] 2>/dev/null; then HOT_SWITCH_HARD_OFF=1; fi
+hot_switch_enabled() {
+  [ "$HOT_SWITCH_HARD_OFF" = "1" ] && return 1
+  case "$(hot_switch_pref_mode)" in
+    on) return 0 ;;
+    off) return 1 ;;
+  esac
+  [ "$HOT_SWITCH_ENV_ON" = "1" ]
+}
+hot_switch_source() {
+  if [ "$HOT_SWITCH_HARD_OFF" = "1" ]; then echo "hard-off"; return 0; fi
+  case "$(hot_switch_pref_mode)" in
+    on|off) echo "menu"; return 0 ;;
+  esac
+  [ "$HOT_SWITCH_ENV_ON" = "1" ] && { echo "repo-var"; return 0; }
+  echo "default"
+}
+HOT_SWITCH_MODE=0
+if hot_switch_enabled; then HOT_SWITCH_MODE=1; fi
+export EGRESS_HOT_SWITCH="$HOT_SWITCH_MODE"
+HOT_SWITCH_MAX="${EGRESS_HOT_SWITCH_MAX:-3}"
+case "$HOT_SWITCH_MAX" in ''|*[!0-9]*) HOT_SWITCH_MAX=3 ;; esac
+HOT_SWITCH_TIMEOUT="${EGRESS_HOT_SWITCH_TIMEOUT:-180}"
+case "$HOT_SWITCH_TIMEOUT" in ''|*[!0-9]*) HOT_SWITCH_TIMEOUT=180 ;; esac
+HOT_COUNT_FILE="$EGRESS_DIR/hot-switch.count"
+HOT_COUNT=$(cat "$HOT_COUNT_FILE" 2>/dev/null || echo 0)
+case "$HOT_COUNT" in ''|*[!0-9]*) HOT_COUNT=0 ;; esac
+HOT_ATTEMPT="${RUN_OPENCODE_HOT_ATTEMPT:-0}"
+case "$HOT_ATTEMPT" in ''|*[!0-9]*) HOT_ATTEMPT=0 ;; esac
+if [ "$HOT_SWITCH_MODE" = "1" ]; then
+  echo "hot egress switch: enabled (source=$(hot_switch_source), attempt=$HOT_ATTEMPT/$HOT_SWITCH_MAX, timeout=${HOT_SWITCH_TIMEOUT}s)"
+else
+  echo "hot egress switch: disabled (source=$(hot_switch_source), EGRESS_HOT_SWITCH_RAW=${HOT_SWITCH_ENV_RAW:-0}, budget=${BUDGET:-0}, recovery=${CI_RECOVERY:-0})"
+fi
+SID=""
+# Option C receives the exact session this run opens, so it never
+# guesses a different front/pinned target from restored state.
+RESUME_SID=""
+if [ -f "$HOME/.config/opencode/tg-chats.json" ]; then
+  SID=$(jq -r '.front // empty' "$HOME/.config/opencode/tg-chats.json" 2>/dev/null || true)
+fi
+# R2513: session presence probe. Uses the sqlite3 CLI (present on
+# ubuntu-latest) instead of an inline Python heredoc — a heredoc whose
+# contents are column-0 inside `run: |` breaks YAML parsing.
+SID_PRESENT="n/a"
+DB="$HOME/.local/share/opencode/opencode.db"
+if [ -n "$SID" ] && [ -f "$DB" ] && command -v sqlite3 >/dev/null 2>&1; then
+  TABLES=$(sqlite3 "$DB" ".tables" 2>/dev/null || echo "")
+  if echo " $TABLES " | grep -qw session_v2; then
+    HIT=$(sqlite3 "$DB" "SELECT 1 FROM session_v2 WHERE id = '$SID' LIMIT 1" 2>/dev/null || true)
+    [ "$HIT" = "1" ] && SID_PRESENT="yes" || SID_PRESENT="no"
+  elif echo " $TABLES " | grep -qw session; then
+    HIT=$(sqlite3 "$DB" "SELECT 1 FROM session WHERE id = '$SID' LIMIT 1" 2>/dev/null || true)
+    [ "$HIT" = "1" ] && SID_PRESENT="yes" || SID_PRESENT="no"
+  else
+    SID_PRESENT="no-table"
+  fi
+fi
+echo "bound session probe: present=$SID_PRESENT"
+RECOVER_LINE=""
+if { [ "$SID_PRESENT" = "no" ] || [ "$SID_PRESENT" = "no-table" ] || [ -z "$SID" ]; } \
+   && [ -f "$DB" ] && command -v sqlite3 >/dev/null 2>&1; then
+  TABLES=$(sqlite3 "$DB" ".tables" 2>/dev/null || echo "")
+  for tbl in session_message message_v2 message; do
+    if echo " $TABLES " | grep -qw "$tbl"; then
+      RECOVER_LINE=$(sqlite3 "$DB" "SELECT session_id || ' ' || COUNT(*) FROM $tbl GROUP BY session_id ORDER BY COUNT(*) DESC LIMIT 1" 2>/dev/null || true)
+      [ -n "$RECOVER_LINE" ] && break
+    fi
+  done
+fi
+RECOVER="${RECOVER_LINE%% *}"
+RECOVER_MSGS="${RECOVER_LINE##* }"
+[ -z "$RECOVER_MSGS" ] && RECOVER_MSGS="0"
+echo "recovery probe: recover=$([ -n "$RECOVER" ] && echo yes || echo no) msgs=$RECOVER_MSGS"
+if [ "${CI_RECOVERY:-0}" = "1" ]; then
+  # R2755: a clean recovery intentionally starts with NO bound session (the
+  # preparation cleared every front and deleted the DB). `--continue` would
+  # create/resume a stray session before the bridge consumes the recovery
+  # request, so boot bare and let processCiRecovery create + switch the single
+  # repair session.
+  ARGS=(--standalone)
+  RESUME_SID=""
+  echo "clean recovery: launching without a bound session; the bridge creates the repair session"
+elif [ -n "$SID" ] && [ "$SID_PRESENT" = "yes" ]; then
+  ARGS=(--standalone --session "$SID")
+  RESUME_SID="$SID"
+  echo "resuming bound session present_in_db=$SID_PRESENT"
+elif [ -n "$SID" ] && [ "$SID_PRESENT" != "no" ] && [ "$SID_PRESENT" != "no-table" ]; then
+  ARGS=(--standalone --session "$SID")
+  RESUME_SID="$SID"
+  echo "resuming pinned session (db unreadable, present_in_db=$SID_PRESENT)"
+elif [ -n "$RECOVER" ]; then
+  ARGS=(--standalone --session "$RECOVER")
+  RESUME_SID="$RECOVER"
+  echo "recovery: bound absent (present_in_db=$SID_PRESENT); pinned the richest restored session (msgs=$RECOVER_MSGS)"
+else
+  ARGS=(--standalone --continue)
+  RESUME_SID=""
+  if [ -n "$SID" ]; then
+    echo "bound session absent (present_in_db=$SID_PRESENT); no richer session to recover; falling back to --continue"
+  else
+    echo "no bound session found; continuing the last session"
+  fi
+fi
+# Option C (resume-once-v2 plugin): arm one post-restart continuation
+# per interrupted session. R2624 (operator: "ses_<redacted>怎么没有跨ci接力"):
+# the old block armed only RESUME_SID (the single session this run
+# opens), so another bot's interrupted turn was never even evaluated.
+# Arm every registered bot's persisted front/pinned target; the plugin
+# still applies its per-session gates (halted / loop-off / active loop /
+# quota tail) independently, so this widens coverage without forcing a
+# resume. Default on.
+RESUME_ONCE_ENABLED=1
+if printf '%s' "${CI_RESUME_ONCE:-1}" | grep -qiE '^(0|false|no|off)$'; then
+  RESUME_ONCE_ENABLED=0
+fi
+resume_front_of() {
+  local st="$1" sid=""
+  sid=$(jq -r '.front // empty' "$st" 2>/dev/null || true)
+  case "$sid" in ses_*) printf '%s' "$sid"; return 0 ;; esac
+  sid=$(jq -r '.pinned // empty' "$st" 2>/dev/null || true)
+  case "$sid" in ses_*) printf '%s' "$sid" ;; esac
+}
+# R2649/R2665: a session with an **actionable** 429 rollover request must NOT
+# also receive an Option C resume prompt. The bridge is about to create a fresh
+# session and continue the task there; resuming the old one first would spend a
+# turn (and a free-quota message) right before the switch.
+# A request that is merely waiting (loop stopped / session halted / Bot offline)
+# is not actionable: the bridge keeps it, so suppressing Option C would deadlock
+# both mechanisms. rollover-pending.sh implements the same gate as the bridge.
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/rollover-pending.sh"
+RESUME_ONCE_LIST=""
+if [ "$RESUME_ONCE_ENABLED" = "1" ] && [ -n "$RESUME_SID" ] && ! rollover_pending_for "$RESUME_SID"; then
+  # R2805 (operator: "stopping is only the loop; tail recovery is to finish the
+  # output"): a stopped Bot still needs its interrupted turn finished, so the
+  # explicit --session is armed unless the session is ⏹ halted. The bot loop
+  # below also arms stopped fronts (dedup preserves this first position).
+  if sid_owner_halted "$RESUME_SID"; then
+    say "option C resume-once skipped for $RESUME_SID (halted)"
+  else
+    RESUME_ONCE_LIST="$RESUME_SID"
+  fi
+fi
+RESUME_ONCE_SIDS=""
+if [ "$RESUME_ONCE_ENABLED" = "1" ]; then
+  # Keep the bot registry's order (first entry = tg-chats.json, the
+  # rest = tg-chats-<id>.json), matching auto-continue's discovery.
+  _bots_json="$HOME/.config/opencode/tg-bots.json"
+  if [ -f "$_bots_json" ] && command -v jq >/dev/null 2>&1; then
+    _first_bot=1
+    while IFS= read -r _botid; do
+      [ -n "$_botid" ] || continue
+      # R2665: an offline Bot (token rejected / duplicate of another Bot) has
+      # no process to answer a resume prompt. Arming it only spends quota.
+      if bot_is_offline "$_botid"; then
+        say "option C resume-once skipped for $_botid (offline: invalid/duplicate token)"
+        continue
+      fi
+      # Same convention as auto-continue.resolveExtraTargetPaths:
+      # the first registry entry owns tg-chats.json, the rest own
+      # tg-chats-<id>.json.
+      if [ "$_first_bot" = "1" ]; then
+        _state="$HOME/.config/opencode/tg-chats.json"
+        _first_bot=0
+      else
+        _state="$HOME/.config/opencode/tg-chats-${_botid}.json"
+      fi
+      [ -f "$_state" ] || continue
+      _sid=$(resume_front_of "$_state")
+      # R2805: `/loop stop` only stops the auto-loop. Tail recovery exists to
+      # finish an interrupted output, so a stopped Bot is still armed; the
+      # plugin decides from the actual tail (clean turns stay skipped).
+      # ⏹ halted remains the hard gate — skip arming entirely.
+      if [ -n "$_sid" ] && bot_sid_halted "$_botid" "$_state" "$_sid"; then
+        say "option C resume-once skipped for $_sid (halted)"
+        continue
+      fi
+      if [ -n "$_sid" ] && bot_sid_stopped "$_botid" "$_state" "$_sid"; then
+        say "option C resume-once armed for $_sid (tail recovery; loop stopped)"
+      fi
+      if [ -n "$_sid" ] && ! rollover_pending_for "$_sid"; then
+        RESUME_ONCE_LIST="${RESUME_ONCE_LIST:+$RESUME_ONCE_LIST,}$_sid"
+      elif [ -n "$_sid" ]; then
+        say "option C resume-once skipped for $_sid (actionable 429 rollover)"
+      fi
+    done < <(jq -r '.bots[]?.id // empty' "$_bots_json" 2>/dev/null || true)
+  else
+    # Registry missing/unreadable: fall back to every persisted bot
+    # state file. Globbing tg-chats*.json also covers the primary.
+    for _state in "$HOME"/.config/opencode/tg-chats.json "$HOME"/.config/opencode/tg-chats-*.json; do
+      [ -f "$_state" ] || continue
+      _bid=$(basename "$_state" .json)
+      if [ "$_bid" = "tg-chats" ]; then _bid=primary; else _bid=${_bid#tg-chats-}; fi
+      bot_is_offline "$_bid" && continue
+      _sid=$(resume_front_of "$_state")
+      if [ -n "$_sid" ] && bot_sid_halted "$_bid" "$_state" "$_sid"; then
+        say "option C resume-once skipped for $_sid (halted)"
+        continue
+      fi
+      if [ -n "$_sid" ] && bot_sid_stopped "$_bid" "$_state" "$_sid"; then
+        say "option C resume-once armed for $_sid (tail recovery; loop stopped)"
+      fi
+      if [ -n "$_sid" ] && ! rollover_pending_for "$_sid"; then
+        RESUME_ONCE_LIST="${RESUME_ONCE_LIST:+$RESUME_ONCE_LIST,}$_sid"
+      fi
+    done
+  fi
+  # Deduplicate (bots may share a front), preserving first-seen order.
+  RESUME_ONCE_SIDS=$(printf '%s\n' "$RESUME_ONCE_LIST" | tr ',' '\n' | awk 'NF && !seen[$0]++' | paste -sd, -)
+fi
+# R2649/R2665: make the pending rollover visible in the boot log. Only
+# actionable requests are consumed this run; waiting ones are kept by the bridge
+# for a later /loop start and must not suppress quota-tail recovery.
+if [ -d "$HOME/.config/opencode/rollover-requests" ]; then
+  _ro_n=$(find "$HOME/.config/opencode/rollover-requests" -maxdepth 1 -name 'ses_*.json' 2>/dev/null | wc -l)
+  _ro_a=0
+  while IFS= read -r _rf; do
+    rollover_request_actionable "$_rf" && _ro_a=$((_ro_a + 1))
+  done < <(find "$HOME/.config/opencode/rollover-requests" -maxdepth 1 -name 'ses_*.json' 2>/dev/null)
+  [ "${_ro_n:-0}" -gt 0 ] && echo "429 rollover requests pending: $_ro_n ($_ro_a actionable; waiting/orphan requests do not block quota-tail recovery)"
+fi
+if [ "$RESUME_ONCE_ENABLED" = "1" ] && [ -n "$RESUME_ONCE_SIDS" ]; then
+  export RESUME_ONCE_SIDS
+  say "option C resume-once armed: $RESUME_ONCE_SIDS"
+else
+  export RESUME_ONCE_SIDS=""
+  if [ "$RESUME_ONCE_ENABLED" = "1" ]; then
+    echo "option C resume-once skipped: no explicit session (--continue path)"
+  else
+    echo "option C resume-once disabled by CI_RESUME_ONCE=${CI_RESUME_ONCE:-}"
+  fi
+fi
+# R2622 (operator: "200-429测试有没有进一步优化"): zero-message gateway
+# preflight. The local proxy is already pointed at the selected
+# upstream. Send a deliberately malformed JSON body to the exact
+# completion endpoint: the gateway rejects it with 400 before any
+# model call, so this spends NO free message. It proves the selected
+# path reaches the real inference gateway. R2625 live finding: the
+# gateway validates the body BEFORE quota, so this probe returned 400
+# at 05:54:44 while the real turn 429'd at 05:55:08 (24s later). The
+# 429 branch below is a safety net, not a quota oracle. The first real
+# turn remains the authoritative quota test; a round-end R2625
+# zengate probe answers whether the quota is path-specific.
+if [ ! -f "$EGRESS_DIR/stop" ] && [ "${EGRESS_GATEWAY_PREFLIGHT:-1}" != "0" ]; then
+  GWMETA="$EGRESS_DIR/gateway-preflight.meta"
+  GWERR="$EGRESS_DIR/gateway-preflight.err"
+  rm -f "$GWMETA" "$GWERR"
+  GWOUT=$(EGRESS_GATEWAY_META="$GWMETA" \
+    bash "$GITHUB_WORKSPACE/.github/scripts/egress-preflight-gateway.sh" 8 2>"$GWERR" || true)
+  GWCODE=${GWOUT%%$'\t'*}
+  GWWHY=${GWOUT##*$'\t'}
+  [ -n "$GWCODE" ] || GWCODE=000
+  [ -n "$GWWHY" ] || GWWHY=transport
+  GWRA=$(sed -n 's/^retry_after=//p' "$GWMETA" 2>/dev/null | head -1)
+  echo "gateway preflight (0 messages): code=$GWCODE reason=$GWWHY${GWRA:+ retry_after=${GWRA}s}"
+  if [ "$GWWHY" = "quota" ]; then
+    GWUP=$(cat "$EGRESS_DIR/upstream" 2>/dev/null || echo '?')
+    printf '%s\n' "quota 429 on the selected egress during zero-message gateway preflight (upstream=$GWUP, retry_after=${GWRA:-?}s); ending this round before OpenCode spends a real message" > "$EGRESS_DIR/stop"
+    # Keep the candidate out of the next selection for the provider's
+    # reset window. This mirrors egress-watch.sh blacklist_selected;
+    # direct keys are runner-IP scoped, relay/http keys are the
+    # upstream entry.
+    if [ -s "$HOME/.config/opencode/exit-proxy.json" ]; then
+      # egress-lib.sh sets -u; keep that from leaking into the rest
+      # of this step (which relies on set +e and optional vars).
+      (
+        set -uo pipefail
+        # shellcheck source=egress-lib.sh
+        . "$GITHUB_WORKSPACE/.github/scripts/egress-lib.sh"
+        egress_bl_init
+        _kind=$(jq -r '.kind // ""' "$HOME/.config/opencode/exit-proxy.json" 2>/dev/null || true)
+        _dip=$(jq -r '.direct_ip // ""' "$HOME/.config/opencode/exit-proxy.json" 2>/dev/null || true)
+        _eg=$(jq -r '.egress_ip // ""' "$HOME/.config/opencode/exit-proxy.json" 2>/dev/null || true)
+        case "$_kind" in
+          direct) _key="direct:${_dip:-unknown}" ;;
+          relay|http) _key="$GWUP" ;;
+          *) _key="" ;;
+        esac
+        if [ -n "$_key" ]; then
+          _ttl=21600
+          if [ -n "$GWRA" ] && [ "$GWRA" -gt "$_ttl" ] 2>/dev/null; then _ttl="$GWRA"; fi
+          egress_bl_add "$_key" "$_eg" "quota-after-gateway-preflight" "$_ttl" || true
+          echo "gateway preflight blacklisted $_key for ${_ttl}s (retry_after=${GWRA:-?}s)"
+        fi
+      )
+    fi
+  elif [ "$GWWHY" != "ok" ]; then
+    echo "::warning::zero-message gateway preflight code=$GWCODE reason=$GWWHY; continuing to the real turn (the watcher handles transport/quota)"
+  fi
+fi
+if [ -f "$EGRESS_DIR/stop" ]; then
+  # R2567: the watcher can reject the selected path before OpenCode is
+  # even started (provider traffic bypassed the relay / relay rotated).
+  # pkill cannot catch a not-yet-started process, so honor the marker
+  # here and never start an unmonitored round.
+  echo "::error::egress watcher rejected the selected path before the round started: $(tr '\n' ' ' < "$EGRESS_DIR/stop" 2>/dev/null | cut -c1-300)"
+  RC=0
+else
+  # R2824（运营者：「每一次更新都热重载」）：仓库里的 plugins/v2lib/scripts 一变更，
+  # 就同步到运行态并给运行态入口追加 reload trigger；不再等下一次 CI run。
+  # 独立 daemon 而不是插件：即使某次坏代码让插件装载失败，watcher 仍活着，
+  # 下一次修正会再次同步并自愈。只监听仓库，hotreload.sh 写运行态，不会回环。
+  if [ "${HOT_RELOAD_WATCH:-1}" != "0" ] && command -v node >/dev/null 2>&1; then
+    _hr_repo="${SESSIONS_DIR:-/home/runner/work/sessions}/opencode/config"
+    if [ -n "${HOT_RELOAD_PID:-}" ] && kill -0 "$HOT_RELOAD_PID" 2>/dev/null; then
+      # R2884: keep the repo->live watcher alive across a hot restart.
+      echo "hot reload watcher adopted: pid=$HOT_RELOAD_PID repo=$_hr_repo"
+    elif [ -f "$_hr_repo/scripts/hot-reload-watch.mjs" ]; then
+      HOT_RELOAD_LOG="$RUNNER_TEMP/hot-reload-watch.log" \
+      HOT_RELOAD_ECHO=0 \
+      HOT_RELOAD_SYNC_ON_START="${HOT_RELOAD_SYNC_ON_START:-0}" \
+        node "$_hr_repo/scripts/hot-reload-watch.mjs" \
+        >> "$RUNNER_TEMP/hot-reload-watch.stderr" 2>&1 &
+      HOT_RELOAD_PID=$!
+      echo "hot reload watcher started: pid=$HOT_RELOAD_PID repo=$_hr_repo log=$RUNNER_TEMP/hot-reload-watch.log"
+    else
+      echo "hot reload watcher skipped: missing $_hr_repo/scripts/hot-reload-watch.mjs"
+    fi
+  else
+    echo "hot reload watcher disabled (HOT_RELOAD_WATCH=${HOT_RELOAD_WATCH:-1}, node=$(command -v node >/dev/null 2>&1 && echo yes || echo no))"
+  fi
+  export EGRESS_HOT_RELOAD_PID="${HOT_RELOAD_PID:-}"
+  if [ "${BUDGET:-0}" -gt 0 ] 2>/dev/null; then
+    # Explicit operator budget only; the default is 0 (no timeout).
+    TERM=xterm-256color timeout --signal=TERM --kill-after=30s "$BUDGET" \
+      opencode "${ARGS[@]}" --print-logs </dev/null >>"$RUN_LOG" 2>&1
+  else
+    TERM=xterm-256color opencode "${ARGS[@]}" --print-logs </dev/null >>"$RUN_LOG" 2>&1
+  fi
+  RC=$?
+fi
+# ── R2895: hot-switch completion card ───────────────────────────────────
+# A hot switch rotates the upstream in place, so the round-end card never runs.
+# Send the same 🌐 egress line the relay path shows, followed by the in-run
+# completion title. Best-effort: the switch must proceed even when Telegram is
+# unavailable or every Bot switch is off (tg-notify exits 0 for intentional
+# skips). The old→new upstream is kept because the new 🌐 line only shows the
+# selected one.
+notify_hot_switch_egress() {
+  local old_up="$1" new_up="$2" reason="$3"
+  local kind up eip direct why line bin text
+  kind=$(jq -r '.kind // "direct"' "$HOME/.config/opencode/exit-proxy.json" 2>/dev/null)
+  up=$(jq -r '.upstream // "direct"' "$HOME/.config/opencode/exit-proxy.json" 2>/dev/null)
+  eip=$(jq -r '.egress_ip // "?"' "$HOME/.config/opencode/exit-proxy.json" 2>/dev/null)
+  direct=$(jq -r '.direct_ip // "?"' "$HOME/.config/opencode/exit-proxy.json" 2>/dev/null)
+  case "$reason" in
+    quota) why="配额 429" ;;
+    manual) why="手动换出口" ;;
+    *) why="${reason:-热切换}" ;;
+  esac
+  line="🌐 ${kind}"
+  [ -n "$up" ] && [ "$up" != "$kind" ] && line="$line (${up})"
+  line="$line · 出口 ${eip}"
+  [ "$kind" != "direct" ] && line="$line · 直连 ${direct}"
+  text=$(printf '%s\n%s' "$line" \
+    "🔄 热切换完成（未重启 CI） · ${why} · ${old_up:-?} → ${new_up:-?} · run ${GITHUB_RUN_ID:-?}")
+  bin="$SCRIPT_DIR/tg-notify.sh"
+  [ -f "$bin" ] || bin="$GITHUB_WORKSPACE/.github/scripts/tg-notify.sh"
+  if [ ! -f "$bin" ]; then
+    say "hot switch: tg-notify.sh not found; egress card skipped"
+    return 0
+  fi
+  printf '%s' "$text" | TG_NOTIFY_CLASS=egress bash "$bin" egress 2>&1 | sed 's/^/  /' || true
+}
+
+# ── R2884: hot egress switch ─────────────────────────────────────────────
+# Triggered by (a) a verified quota stop from egress-watch.sh / the zero-message
+# gateway preflight, or (b) a manual /proxy next request written by the bridge.
+# Rotate the local proxy's upstream, then re-exec this same step. The proxy,
+# workspace and session DB survive; only the OpenCode process restarts. Any
+# failure or budget exhaustion falls through to the existing round-end/relay
+# path, so the mode can only replace restarts, never remove the fallback.
+hot_switch_reason=""
+if [ -f "$EGRESS_DIR/hot-switch.request" ]; then
+  hot_switch_reason="manual"
+elif [ -f "$EGRESS_DIR/stop" ] \
+     && grep -qiE 'quota|free[- ]limit|FreeUsageLimitError|provider\.free-limit' "$EGRESS_DIR/stop"; then
+  hot_switch_reason="quota"
+elif [ -f "$RUNNER_TEMP/round-end.json" ] \
+     && grep -qiE 'quota|free[- ]limit|FreeUsageLimitError|provider\.free-limit' "$RUNNER_TEMP/round-end.json"; then
+  hot_switch_reason="quota"
+fi
+# R2902（运营者：「选择热重载时仍然会出现重启ci」）：预算只限制**连续没有健康
+# 回合**的热切换。旧实现把整轮 CI 的所有切换都累加：即使每次新出口都正常跑了
+# 很久，第 4 次额度 429 仍会回落 CI 重启。这里必须放在 OpenCode 退出之后、
+# 预算判断之前 —— 此时 round-200-count 才是当前出口自上次切换以来产出的健康
+# 回合数（每次成功切换都会把它清零）。
+if [ "$HOT_SWITCH_MODE" = "1" ] && [ -n "$hot_switch_reason" ] && [ "$HOT_COUNT" -gt 0 ] \
+   && [ -f "$RUNNER_TEMP/round-200-count" ]; then
+  _hot_healthy=$(tr -cd '0-9' < "$RUNNER_TEMP/round-200-count" 2>/dev/null | head -c 9)
+  case "$_hot_healthy" in ''|*[!0-9]*) _hot_healthy=0 ;; esac
+  if [ "$_hot_healthy" -gt 0 ]; then
+    say "hot switch: healthy turn since last switch; resetting budget (was $HOT_COUNT/$HOT_SWITCH_MAX)"
+    HOT_COUNT=0
+    printf '0\n' > "$HOT_COUNT_FILE"
+  fi
+fi
+HOT_SWITCH_EFFECTIVE=0
+if hot_switch_enabled; then HOT_SWITCH_EFFECTIVE=1; fi
+if [ "$HOT_SWITCH_EFFECTIVE" = "1" ] && [ -n "$hot_switch_reason" ] && [ "$HOT_COUNT" -lt "$HOT_SWITCH_MAX" ]; then
+  say "hot switch: reason=$hot_switch_reason attempt=$((HOT_COUNT + 1))/$HOT_SWITCH_MAX; rotating egress without ending the CI round"
+  # The watcher is the only other stop/blacklist writer. It already exited on a
+  # quota stop; for a manual request it is still tailing, so stop it first.
+  # Kill its `tail -F` child too, otherwise it lingers until the next log line.
+  if [ -n "${WATCH_PID:-}" ]; then
+    pkill -TERM -P "$WATCH_PID" 2>/dev/null || true
+    kill "$WATCH_PID" 2>/dev/null || true
+    wait "$WATCH_PID" 2>/dev/null || true
+    WATCH_PID=""
+  fi
+  # R2915（运营者：多活跃会话谁先 429 就换谁会话并且换 IP；单会话第二次 429
+  # 换 IP+会话）：hot switch 只重启 OpenCode，不等 workflow 的 round-end 写入器。
+  # 这里在轮换 IP 之前先按证据写一次 rollover 请求；restarted 桥在新出口上
+  # 认领它并换会话，因此「换 IP + 换会话」在同一个 CI run 内完成。
+  # 写入器按「活跃会话数」判定：≥2 个活跃会话时第一个 429 即写请求；唯一
+  # 活跃会话的第一次 429（streak=1）不写请求，仍然只换 IP。
+  if [ "$hot_switch_reason" = "quota" ]; then
+    _RO_SH="$SCRIPT_DIR/write-rollover-requests.sh"
+    [ -f "$_RO_SH" ] || _RO_SH="$GITHUB_WORKSPACE/.github/scripts/write-rollover-requests.sh"
+    if [ -f "$_RO_SH" ]; then
+      say "hot switch: evaluating 429 session rollover before the IP rotation"
+      _RO_OUT=$(ROLLOVER_429_COUNTER=0 bash "$_RO_SH" "quota-hot-switch" 2>&1 || true)
+      [ -n "$_RO_OUT" ] && printf '%s\n' "$_RO_OUT" | sed 's/^/  /'
+    fi
+  fi
+  OLD_UP=$(cat "$EGRESS_DIR/upstream" 2>/dev/null || echo '?')
+  ROTATE_SH="$SCRIPT_DIR/egress-rotate.sh"
+  [ -f "$ROTATE_SH" ] || ROTATE_SH="$GITHUB_WORKSPACE/.github/scripts/egress-rotate.sh"
+  ROTATE_RC=1
+  if [ -f "$ROTATE_SH" ]; then
+    timeout "${HOT_SWITCH_TIMEOUT}s" bash "$ROTATE_SH" --reason "$hot_switch_reason" \
+      >> "$EGRESS_DIR/hot-switch.log" 2>&1
+    ROTATE_RC=$?
+  else
+    echo "::warning::hot switch: rotation script not found ($ROTATE_SH)"
+  fi
+  NEW_UP=$(cat "$EGRESS_DIR/upstream" 2>/dev/null || echo '?')
+  if [ "$ROTATE_RC" -eq 0 ] && [ "$NEW_UP" != "?" ] && [ "$NEW_UP" != "$OLD_UP" ]; then
+    HOT_COUNT=$((HOT_COUNT + 1))
+    printf '%s\n' "$HOT_COUNT" > "$HOT_COUNT_FILE"
+    # Preserve this CI run's healthy-turn count across process restarts. The
+    # plugin overwrites round-200-count per process; sum the attempts here.
+    if [ -f "$RUNNER_TEMP/round-200-count" ]; then
+      _hot_n=$(tr -cd '0-9' < "$RUNNER_TEMP/round-200-count" 2>/dev/null | head -c 9)
+      case "$_hot_n" in ''|*[!0-9]*) _hot_n=0 ;; esac
+      HOT_200_BASE=$(( ${HOT_200_BASE:-0} + _hot_n ))
+      export HOT_200_BASE
+      # Reset the per-process file so a second switch before the restarted
+      # plugin writes it cannot count the same healthy turns twice.
+      printf '0\n' > "$RUNNER_TEMP/round-200-count" 2>/dev/null || true
+    fi
+    rm -f "$EGRESS_DIR/stop" "$EGRESS_DIR/hot-switch.request" \
+          "$EGRESS_DIR/quota-probe.meta" "$RUNNER_TEMP/round-end.json" 2>/dev/null || true
+    export EGRESS_PROXY_PID="$PROXY_PID"
+    export EGRESS_HOT_RELOAD_PID="${HOT_RELOAD_PID:-}"
+    export RUN_OPENCODE_HOT_ATTEMPT="$HOT_COUNT"
+    export EGRESS_WATCH_TAIL_FROM_END=1
+    export EGRESS_WATCH_APPEND=1
+    # The restarted process sees a pre-boot quota tail on a NEW egress. This is
+    # exactly what resume-once's quota-recover gate needs to finish the turn.
+    export RESUME_ONCE_QUOTA_RECOVER=1
+    say "hot switch: $OLD_UP -> $NEW_UP (kind=$(jq -r '.kind // "?"' "$HOME/.config/opencode/exit-proxy.json" 2>/dev/null) egress=$(jq -r '.egress_ip // "?"' "$HOME/.config/opencode/exit-proxy.json" 2>/dev/null)); restarting OpenCode in this CI run (no relay)"
+    # R2895: the relay path's 🌐 line never runs for an in-run switch; send it
+    # here so the operator sees the new exit even though the CI round continues.
+    notify_hot_switch_egress "$OLD_UP" "$NEW_UP" "$hot_switch_reason"
+    exec bash "${BASH_SOURCE[0]}" "$@"
+  fi
+  say "hot switch: rotation did not produce a new egress (rc=$ROTATE_RC, old=$OLD_UP, new=$NEW_UP); falling back to the normal round-end/relay path"
+  rm -f "$EGRESS_DIR/hot-switch.request" 2>/dev/null || true
+  if [ "$hot_switch_reason" = "manual" ]; then
+    # A manual switch has no quota stop marker to relay; write one so the
+    # workflow starts a fresh run (and selects a new egress) instead of
+    # treating a killed OpenCode process as a successful round.
+    printf '%s\n' "manual egress hot switch failed (rc=$ROTATE_RC); ending this round so the next run re-selects an egress" > "$EGRESS_DIR/stop"
+  fi
+elif [ "$HOT_SWITCH_EFFECTIVE" = "1" ] && [ -n "$hot_switch_reason" ]; then
+  # Budget exhausted: the next run must select a fresh egress through the
+  # normal relay path. A quota stop already carries its marker; a manual
+  # request has none, so drop it and let the round end normally.
+  say "hot switch: budget exhausted (count=$HOT_COUNT/$HOT_SWITCH_MAX, reason=$hot_switch_reason); falling back to the normal round-end/relay path"
+  rm -f "$EGRESS_DIR/hot-switch.request" 2>/dev/null || true
+elif [ "$HOT_SWITCH_EFFECTIVE" != "1" ] && [ -f "$EGRESS_DIR/hot-switch.request" ]; then
+  # R2894: the menu was toggled off after a manual request was written. Drop
+  # the stale request so the round ends through the normal path instead of
+  # silently rotating later.
+  say "hot switch: request ignored (mode disabled); ending this round normally"
+  rm -f "$EGRESS_DIR/hot-switch.request" 2>/dev/null || true
+fi
+if [ -f "$EGRESS_DIR/stop" ]; then
+  STOP_REASON=$(tr '\n' ' ' < "$EGRESS_DIR/stop" 2>/dev/null | cut -c1-300)
+  echo "watcher_stop=true" >> "$GITHUB_OUTPUT"
+  echo "watcher_reason=${STOP_REASON:-unknown}" >> "$GITHUB_OUTPUT"
+  # R2596/R2620: an egress quota stop is external (free-tier usage
+  # limit), not a content/code failure. It must not count toward the
+  # content-failure pause: failure_guard treats it as an egress-only
+  # round and relays immediately. The general no-healthy-turn guard
+  # still pauses after 3 such rounds.
+  if printf '%s' "$STOP_REASON" | grep -qiE 'quota|free[- ]limit|FreeUsageLimitError|provider\.free-limit'; then
+    echo "egress_quota_stop=true" >> "$GITHUB_OUTPUT"
+  fi
+  # R2620 (operator: "改为出现一个429就重启吧"): a single verified
+  # quota 429 is an egress-only round and must relay immediately. Do
+  # not pause the loop here; the general 3-rounds-without-a-healthy-turn
+  # guard still applies. Do not match the watcher's old 3-429 wording.
+  # R2535：watcher 是进程外停止，不能一律按失败计。auto-continue 在首个
+  # 正常 assistant 回合写该标记；有 200 的轮次必须清零 streak（运营者规则：
+  # 只有连续 3 轮没有任何 200 才停循环）。
+  if [ -f "$RUNNER_TEMP/round-had-success" ]; then
+    echo "round_success=true" >> "$GITHUB_OUTPUT"
+    echo "::notice::egress watcher ended this round after a healthy turn; CI_FAIL_STREAK will reset"
+  else
+    echo "round_success=false" >> "$GITHUB_OUTPUT"
+  fi
+  echo "::warning::egress watcher ended this round: ${STOP_REASON:-unknown}; relay policy decides whether to pause"
+  RC=0
+elif [ -f "$RUNNER_TEMP/round-end.json" ]; then
+  # R2521: auto-continue END-ROUND-CI writes this marker. It used to exit 0
+  # silently, so failure_guard treated the round as a success and reset
+  # CI_FAIL_STREAK forever. The marker carries whether any healthy turn ran.
+  STOP_REASON=$(jq -r '.reason // "auto-continue ended the round"' "$RUNNER_TEMP/round-end.json" 2>/dev/null || echo "auto-continue ended the round")
+  ROUND_SUCCESS=$(jq -r '.success // false' "$RUNNER_TEMP/round-end.json" 2>/dev/null || echo false)
+  echo "watcher_stop=true" >> "$GITHUB_OUTPUT"
+  echo "watcher_reason=auto-continue: ${STOP_REASON}" >> "$GITHUB_OUTPUT"
+  echo "round_success=${ROUND_SUCCESS}" >> "$GITHUB_OUTPUT"
+  if printf '%s' "$STOP_REASON" | grep -qiE 'quota|free[- ]limit|FreeUsageLimitError|provider\.free-limit'; then
+    echo "egress_quota_stop=true" >> "$GITHUB_OUTPUT"
+  fi
+  # R2620 (operator: "改为出现一个429就重启吧"): a single verified
+  # quota 429 is an egress-only round and must relay immediately. Do
+  # not pause the loop here; the general 3-rounds-without-a-healthy-turn
+  # guard still applies. Do not match the watcher's old 3-429 wording.
+  echo "::warning::auto-continue ended this round: ${STOP_REASON} (round_success=${ROUND_SUCCESS}); relay policy decides whether to pause"
+  RC=0
+fi
+# R2628 (operator: "改为探测当前出口，因为探测新出口没有意义"): a
+# fresh alternate always has quota, so R2625's direct->relay probe
+# returned 200 on every round and carried no signal. Re-probe the
+# SAME egress the round used (direct -> the same runner IP, relay ->
+# the same relay entry). Diagnostic only: it never changes selection,
+# the stop reason, or the relay policy.
+# R2629 (operator: "如果探测为200就不停止本轮"): egress-watch.sh runs
+# this probe BEFORE stopping and keeps the round on 200. Skip this
+# post-stop fallback when the live probe already wrote its meta.
+if [ "${EGRESS_QUOTA_PROBE:-1}" != "0" ] \
+   && ! grep -qx 'probe_target=current' "$EGRESS_DIR/quota-probe.meta" 2>/dev/null \
+   && printf '%s' "${STOP_REASON:-}" | grep -qiE 'quota 429|FreeUsageLimit|provider\.free-limit'; then
+  section "quota probe"
+  echo "post-stop fallback (live probe did not run)"
+  EGRESS_QUOTA_PROBE=1 bash "$GITHUB_WORKSPACE/.github/scripts/egress-quota-probe.sh" \
+    2>&1 | tee "$EGRESS_DIR/quota-probe.log" || true
+fi
+# R2884: add healthy turns from attempts that were hot-restarted. Without this
+# the egress-only valve would see only the final attempt's count and could
+# pause a loop that actually produced plenty of healthy turns this CI run.
+if [ "${HOT_200_BASE:-0}" -gt 0 ] 2>/dev/null; then
+  _hot_n=0
+  if [ -f "$RUNNER_TEMP/round-200-count" ]; then
+    _hot_n=$(tr -cd '0-9' < "$RUNNER_TEMP/round-200-count" 2>/dev/null | head -c 9)
+    case "$_hot_n" in ''|*[!0-9]*) _hot_n=0 ;; esac
+  fi
+  printf '%s\n' $((_hot_n + HOT_200_BASE)) > "$RUNNER_TEMP/round-200-count"
+fi
+section "opencode result"
+echo "exit=$RC lines=$(wc -l < "$RUN_LOG" 2>/dev/null || echo 0)"
+# R2655（运营者："放宽egress_only条件到本轮200数量小于10"）：auto-continue 把
+# 本轮真实健康 assistant 消息数（≈ 成功上游调用/200，上限 10）写到
+# round-200-count。文件不存在时**不要**输出 round_200_count：旧插件/未安装
+# 本版本的轮次必须保持旧的"有成功即清零"行为，不能因为缺省 0 被误判成 <10。
+if [ -f "$RUNNER_TEMP/round-200-count" ]; then
+  ROUND_200_COUNT=$(tr -cd '0-9' < "$RUNNER_TEMP/round-200-count" 2>/dev/null | head -c 9)
+  case "$ROUND_200_COUNT" in
+    ''|*[!0-9]*) ;;
+    *) echo "round_200_count=$ROUND_200_COUNT" >> "$GITHUB_OUTPUT" ;;
+  esac
+fi
+# R2587（D7）：插件错误只写 /tmp/opencode/v2plugin.log，run 结束随
+# runner 一起消失；旧诊断只 grep OpenCode 主日志，插件注入/桥失败在
+# Actions 日志里看不到。这里把插件 error/warn 尾部打印出来。
+section "plugin errors/warnings"
+if [ -s /tmp/opencode/v2plugin.log ]; then
+  PLUGIN_ERR=$(grep -aE '\] (error|warn): ' /tmp/opencode/v2plugin.log 2>/dev/null | tail -10)
+  PLUGIN_N=$(printf '%s\n' "$PLUGIN_ERR" | grep -c . 2>/dev/null || true)
+  echo "count=${PLUGIN_N:-0} (last 10)"
+  [ -n "$PLUGIN_ERR" ] && printf '%s\n' "$PLUGIN_ERR" | redact | clip | sed 's/^/  /'
+else
+  echo "no plugin log"
+fi
+# R2824: prove whether repo edits hot-reloaded during this run, and whether the
+# watcher died before it could (stderr is empty in the normal path).
+section "hot reload watcher"
+if [ -s "$RUNNER_TEMP/hot-reload-watch.log" ]; then
+  echo "events (last 12):"
+  tail -12 "$RUNNER_TEMP/hot-reload-watch.log" | redact | clip | sed 's/^/  /'
+else
+  echo "no hot reload events"
+fi
+if [ -s "$RUNNER_TEMP/hot-reload-watch.stderr" ]; then
+  echo "stderr (last 5):"
+  tail -5 "$RUNNER_TEMP/hot-reload-watch.stderr" | redact | clip | sed 's/^/  /'
+fi
+ERR_TXT="$RUNNER_TEMP/opencode-errors.txt"
+section "opencode errors"
+if [ -s "$RUN_LOG" ]; then
+  # R2630 (operator: "最后错误显示不对"): the old filter took the first
+  # match from a CR-split TUI line. A spinner frame ("测试机器人连通性…")
+  # can contain a stray keyword later in the same physical line, so the
+  # card showed a truncated progress animation instead of the provider
+  # error. It also kept tg-bridge Telegram API 429s and this_run=false
+  # entries from old sessions. Keep only lines that describe THIS run's
+  # OpenCode/provider failure; tg-bridge errors are printed separately.
+  tr '\r' '\n' < "$RUN_LOG" 2>/dev/null \
+    | sed -E 's/\x1b\[[0-9;?]*[a-zA-Z]//g' \
+    | grep -aE 'FreeUsageLimit|free usage limit|provider\.free-limit|provider\.transport|level=ERROR|error target=|idle_timeout|"type":"error"|HTTP 429|rate.?limit' \
+    | grep -avE 'grep -aE|grep -aoE|grep -aP|ERR_TXT=|opencode-errors\.txt|=== |^[[:space:]]*diag |quota-like' \
+    | grep -avP '[\x{2800}-\x{28FF}]' \
+    | grep -avE '\[tg-bridge/|\[primary\]|\[bot[0-9]+\]' \
+    | grep -av 'this_run=false' \
+    > "$ERR_TXT" 2>/dev/null || true
+  # R2631: one bounded view instead of printing every line twice.
+  echo "total=$(wc -l < "$ERR_TXT" 2>/dev/null || echo 0)"
+  if [ -s "$ERR_TXT" ]; then
+    echo "top repeated:"
+    sed -E 's/\\n.*$//' "$ERR_TXT" | sort | uniq -c | sort -rn | head -10 | redact | clip | sed 's/^/  /'
+    echo "last 5:"
+    tail -5 "$ERR_TXT" | sed -E 's/\\n.*$//; s/^.*cause="//' | redact | clip | sed 's/^/  /'
+  fi
+else
+  echo "no run log"
+fi
+section "egress connections"
+if [ -s "$EGRESS_DIR/proxy.log" ]; then
+  grep -aE 'target=opencode\.ai|epoch [0-9]+:' "$EGRESS_DIR/proxy.log" 2>/dev/null | tail -6 | redact | clip | sed 's/^/  /'
+else
+  echo "no proxy log"
+fi
+section "egress watch"
+_hot_done=$(cat "$HOT_COUNT_FILE" 2>/dev/null || echo 0)
+case "$_hot_done" in ''|*[!0-9]*) _hot_done=0 ;; esac
+_hot_effective=0
+if hot_switch_enabled; then _hot_effective=1; fi
+echo "hot switch: mode=$_hot_effective source=$(hot_switch_source) count=$_hot_done/$HOT_SWITCH_MAX"
+if [ -s "$EGRESS_DIR/hot-switch.log" ]; then
+  echo "hot switch log (last 8):"
+  tail -8 "$EGRESS_DIR/hot-switch.log" | redact | clip | sed 's/^/  /'
+fi
+if [ -s "$EGRESS_DIR/watch.log" ]; then
+  # R2562：watcher 不再轮换；诊断单轮内的连续失败与停止原因。
+  # R2588（D8）：last-40 里常混着“quota-like line ignoring”噪声，先给
+  # 一行计数汇总，让 200→429 / 轮换 / 停轮一眼可判。
+  # R2631: collapse the repetitive tunnel-open/close lines; keep the
+  # failure/stop evidence and a short tunnel tail with byte counts.
+  cnt() { local n; n=$(grep -acE "$1" "$EGRESS_DIR/watch.log" 2>/dev/null || true); echo "${n:-0}"; }
+  echo "summary: upstream=$(cat "$EGRESS_DIR/upstream" 2>/dev/null || echo '?') path_checks=$(cnt 'egress path check') rechecks=$(cnt 'egress path recheck ok') quota=$(cnt 'quota error detected') failures=$(cnt 'egress failure') blacklisted=$(cnt 'blacklisted') stops=$(cnt 'STOP:') ignored_quota=$(cnt 'ignoring')"
+  echo "failures/stops (last 10):"
+  grep -aE 'egress failure|STOP:|blacklisted|selected egress answered 200' "$EGRESS_DIR/watch.log" 2>/dev/null | tail -10 | redact | clip | sed 's/^/  /'
+  echo "recent signals (last 12, tunnel lines collapsed):"
+  grep -avE 'provider connection established \(diagnostic|provider tunnel closed \(close' "$EGRESS_DIR/watch.log" 2>/dev/null | tail -12 | redact | clip | sed 's/^/  /'
+  echo "recent tunnels (last 4):"
+  grep -aE 'provider (connection established|tunnel (closed|idle))' "$EGRESS_DIR/watch.log" 2>/dev/null | tail -4 | redact | clip | sed 's/^/  /'
+else
+  echo "no watch log"
+fi
+section "telegram bridge state"
+if [ -s "$HOME/.config/opencode/tg-chats.json" ]; then
+  jq -c '{iocount, paused, selfmute, halted:(.halted|length), qlen:((.queue//[])|length), pqlen:((.pinqueue//[])|length)}' "$HOME/.config/opencode/tg-chats.json" 2>/dev/null || echo "unreadable"
+else
+  echo "no tg-chats.json"
+fi
+# R2631: `grep -c` prints 0 and exits 1, so the old
+# `$(grep -c ... || echo 0)` emitted "0\n0" and every count was
+# followed by a bare 0 line. Print one aligned row per pattern.
+# R2904: the bridge taps every plugin line to /tmp/opencode/v2plugin.log; the
+# host's stdout does not reliably carry it (the plugin-error section already
+# reads that file). Counting only $RUN_LOG made pinject/selfcheck always look
+# like 0, so a live injection regression could not be told apart from an idle
+# round. Count both, and print a bounded trace tail below.
+PLUGIN_LOG=/tmp/opencode/v2plugin.log
+# A run that never started the bridge has no tap file; point the counters at
+# /dev/null so the 13 greps stay quiet instead of printing "No such file".
+[ -f "$PLUGIN_LOG" ] || PLUGIN_LOG=/dev/null
+section "plugin diag counts"
+for pat in "pinject delivered" "pinject failed" "inject failed" "getUpdates failed" "loop stopped" "sendMessage chunked ok" "free tier" "FreeUsageLimitError" "provider.free-limit" "instance registered" "turnActuallyIdle" "loop skip" "loopskip"; do
+  n=$(grep -ac -- "$pat" "$RUN_LOG" 2>/dev/null || true)
+  p=$(grep -ac -- "$pat" "$PLUGIN_LOG" 2>/dev/null || true)
+  printf '  %-24s run=%-4s plugin=%s\n' "$pat" "${n:-0}" "${p:-0}"
+done
+section "injection trace"
+if [ -s "$PLUGIN_LOG" ]; then
+  trace_n=$(grep -ac 'pinject trace' "$PLUGIN_LOG" 2>/dev/null || true)
+  pass_n=$(grep -ac 'inject selfcheck PASS' "$PLUGIN_LOG" 2>/dev/null || true)
+  warn_n=$(grep -ac 'inject selfcheck WARN' "$PLUGIN_LOG" 2>/dev/null || true)
+  err_n=$(grep -ac 'inject selfcheck ERROR' "$PLUGIN_LOG" 2>/dev/null || true)
+  echo "trace=${trace_n:-0} selfcheck: pass=${pass_n:-0} warn=${warn_n:-0} error=${err_n:-0}"
+  echo "recent decisions (last 12):"
+  grep -a 'pinject trace' "$PLUGIN_LOG" 2>/dev/null | tail -12 | redact | clip | sed 's/^/  /'
+  if [ "${warn_n:-0}" -gt 0 ] 2>/dev/null || [ "${err_n:-0}" -gt 0 ] 2>/dev/null; then
+    echo "selfcheck warnings/errors (last 6):"
+    grep -aE 'inject selfcheck (WARN|ERROR)' "$PLUGIN_LOG" 2>/dev/null | tail -6 | redact | clip | sed 's/^/  /'
+  fi
+else
+  echo "no plugin log"
+fi
+echo "exit_code=$RC" >> "$GITHUB_OUTPUT"
+if [ "$RC" -eq 124 ] || [ "$RC" -eq 137 ] || [ "$RC" -eq 143 ]; then
+  # R2618: only an explicitly requested budget can time out. That is a
+  # deliberate round boundary, not a failed 429 round: end normally and
+  # let the relay policy start the next round.
+  echo "opencode hit the explicit budget; ending this round normally."
+  echo "budget_timeout=true" >> "$GITHUB_OUTPUT"
+  exit 0
+fi
+if [ "$RC" -ne 0 ]; then
+  echo "opencode exited with $RC; this run will not relay."
+fi
+exit "$RC"
