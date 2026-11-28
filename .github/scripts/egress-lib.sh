@@ -75,28 +75,56 @@ egress_relay_default_url() {
 # Read the TG menu preference. Reject anything but a single clean http(s) URL:
 # this value is passed straight to curl, so whitespace/newlines must never come
 # from a hand-edited preference file.
+# R2998（D8/D3）：桥 normalizeRelaySourceUrl() 先 trim，再整串拒
+# [\u0000-\u0020\u007f]，env URL 也走同一校验。selector 此前只拒 [[:space:]]，
+# U+0001–U+0008 / U+000E–U+001F / U+007F 被接受；首尾空白的偏好 URL 被误拒；
+# 仓库变量 EGRESS_RELAY_URL 完全不校验。三处都会让桥与 selector 的优先级分叉。
+egress_normalize_relay_url() {
+  local url="$1"
+  # jq 先按 TS 语义裁剪首尾空白并检查原始 JSON 字符串（含 NUL），避免 bash
+  # 命令替换吞掉 NUL 后把非法 URL 变成合法 URL。
+  url=$(printf '%s' "$url" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')
+  [ -n "$url" ] || return 1
+  # R2975（D8）：桥拒绝超过 512 的 URL；用 C locale 逐字节量，和 ASCII URL
+  # 的 JS length 同口径。
+  [ "$(LC_ALL=C printf '%s' "$url" | wc -c)" -le 512 ] || return 1
+  # R2980（D8）：整串拒空白，不能逐行 grep 后把原文当单个 curl 参数。
+  case "$url" in *[[:space:]]*) return 1 ;; esac
+  # TS 还拒所有其它 C0 控制字符与 DEL；LC_ALL=C 下 [[:cntrl:]] 与之对齐。
+  if printf '%s' "$url" | LC_ALL=C grep -q '[[:cntrl:]]'; then return 1; fi
+  printf '%s\n' "$url" | grep -Eq '^https?://[^[:space:]]+$' || return 1
+  printf '%s\n' "$url"
+}
+
 egress_relay_url_from_pref() {
   [ -s "$EGRESS_RELAY_PREF_FILE" ] || return 1
   command -v jq >/dev/null 2>&1 || return 1
   local url
-  url=$(jq -r '.url // ""' "$EGRESS_RELAY_PREF_FILE" 2>/dev/null) || return 1
-  # R2975（D8）：桥 normalizeRelaySourceUrl() 拒绝超过 512 的 URL（MAX_URL），
-  # selector 也必须忽略，否则桥回落 env/default、selector 却按超长 URL 抓取，
-  # 两侧优先级判定分叉。用 C locale 逐字节量，和 ASCII URL 的 JS length 同口径。
-  [ "$(LC_ALL=C printf '%s' "$url" | wc -c)" -le 512 ] || return 1
-  # R2980（D8）：jq -r 只去末尾换行，内嵌换行会保留；grep -q 只要任一行命中
-  # 就返回 0，随后整串原文被当成单个 curl 参数。桥 normalizeRelaySourceUrl()
-  # 明确拒所有空白，这里必须整串拒收，不能逐行匹配。
-  case "$url" in *[[:space:]]*) return 1 ;; esac
-  printf '%s\n' "$url" | grep -Eq '^https?://[^[:space:]]+$' || return 1
-  printf '%s\n' "$url"
+  # R2998：控制字符（尤其 NUL）必须在 jq 侧判定，不能等 bash 命令替换吞掉。
+  url=$(jq -r '
+    (.url // "") as $u
+    | ($u | gsub("^[\\s]+|[\\s]+$"; "")) as $t
+    | if ($t | type) == "string"
+         and ($t | length) <= 512
+         and (($t | test("[\u0000-\u0020\u007f]") | not))
+         and ($t | test("^https?://[^\\s]+$"))
+      then $t else empty end
+  ' "$EGRESS_RELAY_PREF_FILE" 2>/dev/null) || return 1
+  egress_normalize_relay_url "$url"
 }
 
 _egress_relay_pref_url=$(egress_relay_url_from_pref || true)
 if [ -n "$_egress_relay_pref_url" ]; then
   EGRESS_RELAY_URL="$_egress_relay_pref_url"
 else
-  EGRESS_RELAY_URL="${EGRESS_RELAY_URL:-$(egress_relay_default_url)}"
+  # R2998：env URL 必须与偏好 URL 同口径；非法值回落默认，与 TS
+  # effectiveRelaySource() 一致，不再把带控制字符的仓库变量直接交给 curl。
+  _egress_relay_env_url=$(egress_normalize_relay_url "${EGRESS_RELAY_URL:-}" || true)
+  if [ -n "$_egress_relay_env_url" ]; then
+    EGRESS_RELAY_URL="$_egress_relay_env_url"
+  else
+    EGRESS_RELAY_URL="$(egress_relay_default_url)"
+  fi
 fi
 
 # Both proxy lists use `IP:PORT#CC` rows (CC = country). Stripping the suffix

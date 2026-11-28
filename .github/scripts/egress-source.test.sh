@@ -134,6 +134,24 @@ ck "内嵌换行偏好 URL 被忽略（整串拒空白）" $?
 python3 -c 'import json; print(json.dumps({"url": "https://menu.example/a b/list.txt"}))' > "$PREF"
 [ "$(resolve_url https://env.example/list.txt)" = "https://env.example/list.txt" ]
 ck "内嵌空格偏好 URL 被忽略（与桥同口径）" $?
+
+# R2998（D2/D3）：桥 normalizeRelaySourceUrl() 整串拒
+# [\u0000-\u0020\u007f] 且先 trim，env URL 同样校验。selector 只拒
+# [[:space:]] 时，U+0001/U+001F/U+007F 会被接受，两侧优先级分叉。
+for cp in 0001 0008 000e 001f 007f; do
+  python3 -c 'import json,sys; print(json.dumps({"url": "https://menu.example/a" + chr(int(sys.argv[1],16)) + "b"}))' "$cp" > "$PREF"
+  [ "$(resolve_url https://env.example/list.txt)" = "https://env.example/list.txt" ]
+  ck "R2998: 偏好 URL 含 U+$cp 被忽略（与桥同口径）" $?
+done
+python3 -c 'import json; print(json.dumps({"url": "  https://menu.example/list.txt  "}))' > "$PREF"
+[ "$(resolve_url https://env.example/list.txt)" = "https://menu.example/list.txt" ]
+ck "R2998: 偏好 URL 首尾空白按桥语义 trim 后生效" $?
+rm -f "$PREF"
+[ "$(resolve_url $'https://env.example/a\x01b')" = "https://zip.cm.edu.kg/all.txt" ]
+ck "R2998: env URL 含控制字符被忽略（与桥同口径）" $?
+[ "$(resolve_url '  https://env.example/list.txt  ')" = "https://env.example/list.txt" ]
+ck "R2998: env URL 首尾空白 trim 后生效" $?
+
 rm -f "$PREF"
 grep -qF 'HOME="$(printf '"'"'%s'"'"' "${HOME:-}" | sed -E '"'"'s/^[[:space:]]+//; s/[[:space:]]+$//'"'"')"' "$LIB" \
   && grep -qF '[ -n "$HOME" ] || HOME=/root' "$LIB"
@@ -142,6 +160,9 @@ grep -qF '[ "$(LC_ALL=C printf '"'"'%s'"'"' "$url" | wc -c)" -le 512 ] || return
 ck "egress-lib: 偏好 URL 512 字节上限与桥 MAX_URL 同口径" $?
 grep -qF 'case "$url" in *[[:space:]]*) return 1 ;; esac' "$LIB"
 ck "egress-lib: 偏好 URL 整串空白拒收（非逐行 grep）" $?
+grep -qF "grep -q '[[:cntrl:]]'" "$LIB" \
+  && grep -qF '_egress_relay_env_url=$(egress_normalize_relay_url "${EGRESS_RELAY_URL:-}" || true)' "$LIB"
+ck "egress-lib: C0/DEL 控制字符与 env URL 校验本体仍在" $?
 
 printf '{"url":"file:///etc/passwd"}\n' > "$PREF"
 [ "$(resolve_url https://env.example/list.txt)" = "https://env.example/list.txt" ]

@@ -236,11 +236,28 @@ export FAKE_FAIL_TOKENS=""
 eval "$(sed -n '/^notify_desc()/,/^}$/p;/^notify_retry_after()/,/^}$/p;/^redact_notify_text()/,/^}$/p' "$SCRIPT")"
 ck "R2987: 首个顶层 description 优先于嵌套/重复键" \
   "$([ "$(notify_desc '{"ok":false,"description":"Bad Request: outer","parameters":{"description":"inner secret"}}')" = 'Bad Request: outer' ] && echo yes)"
+# R2996（D3）：嵌套对象出现在顶层 description 之前时，旧 sed 取首个键值对
+# 会把内层 secret 当错误描述，通知降级/重试分支随之走错。
+ck "R2996: 前置嵌套 description 不覆盖顶层错误描述" \
+  "$([ "$(notify_desc '{"parameters":{"description":"inner secret"},"ok":false,"description":"Bad Request: outer"}')" = 'Bad Request: outer' ] && echo yes)"
+ck "R2996: 非 JSON body 仍走 sed 回退（保真不丢描述）" \
+  "$([ "$(notify_desc '{"ok":false,"description":"Bad Request: fallback"')" = 'Bad Request: fallback' ] && echo yes)"
 ck "R2988: retry_after 浮点向上取整并钳到 10" \
   "$([ "$(notify_retry_after '{"parameters":{"retry_after":3.9}}')" = 4 ] && [ "$(notify_retry_after '{"retry_after":12.1}')" = 10 ] && echo yes)"
 ck "R2989: sk-/Bearer/URL token 与短 bot id 均脱敏" \
   "$(out=$(redact_notify_text 'sk-abcdefghijklmnop1234 Bearer abcdefghijklmnop1234 123456:abcdefghijklmnopqrstuvwxyzABCDEF ?key=s3cr3ts3cr3t' dummy); \
      case "$out" in *sk-abcdef*|*Bearer\ abcdef*) echo no;; *123456:abcdef*|*s3cr3ts3cr3t*) echo no;; *) echo yes;; esac)"
+# R2999（D3）：与 sessions log-safe.ts 的 redactSecrets() 逐项同口径。旧 shell
+# 阈值 sk-16 / Bearer-16、字符集少 ~+/、query key 大小写敏感且少 apikey，
+# 第三方短 token 会原样进公开 Actions 日志。
+ck "R2999: sk-/Bearer 阈值与字符集和桥同口径" \
+  "$(out=$(redact_notify_text 'sk-abcdefghijkl Bearer abc+def/ghi~jkl123' dummy); \
+     case "$out" in *sk-abcdefghijkl*|*Bearer\ abc+def*) echo no;; *) echo yes;; esac)"
+ck "R2999: query key 大小写不敏感且含 apikey" \
+  "$(out=$(redact_notify_text '?apiKey=s3cr3ts3cr3t ?API_KEY=s3cr3ts3cr3t ?apikey=s3cr3ts3cr3t' dummy); \
+     case "$out" in *s3cr3ts3cr3t*) echo no;; *) echo yes;; esac)"
+ck "R2999: bot 形态短 token 也脱敏（与 TS /bot 规则同口径）" \
+  "$(case "$(redact_notify_text '/bot12345:abcdefghijk' dummy)" in */bot12345:abcdefghijk*) echo no;; *) echo yes;; esac)"
 
 # Corrupt switch file behaves like ON (same default as the bridge).
 printf '{bad' > "$OPS"
