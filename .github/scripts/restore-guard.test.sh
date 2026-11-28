@@ -65,6 +65,38 @@ ck "restore heartbeat includes the task's last progress line" \
   "$(grep -Fq '${last:+ · last: $last}' "$HERE/restore-workspace.sh" && echo 1 || echo 0)"
 ck "restore failure annotation names task/rc/elapsed/last line" \
   "$(grep -Fq 'failed rc=$rc after ${elapsed}s${last:+ · last: $last}' "$HERE/restore-workspace.sh" && echo 1 || echo 0)"
+
+# R2952（D2）：上面的字面量断言抓不到变量作用域错误。start_task 的 local log
+# 在函数返回后不可见，finish_task 过去据此取 tail，失败注解里的 last 永远为空。
+# 静态锁定按任务名存路径，再用真实函数定义跑一个失败任务做行为断言。
+ck "restore task log path is keyed by task name" \
+  "$(grep -Fq 'declare -A TASK_LOG=()' "$HERE/restore-workspace.sh" \
+     && grep -Fq 'TASK_LOG["$name"]="$log"' "$HERE/restore-workspace.sh" \
+     && grep -Fq 'local log="${TASK_LOG[$name]:-}"' "$HERE/restore-workspace.sh" \
+     && echo 1 || echo 0)"
+
+TD=$(mktemp -d)
+(
+  set -u
+  declare -A TASK_PID=() TASK_T0=() TASK_WATCH=() TASK_LOG=()
+  extract_fn() { sed -n "/^$1()/,/^}/p" "$HERE/restore-workspace.sh"; }
+  eval "$(extract_fn stream_filter; extract_fn start_task; extract_fn finish_task)"
+  start_task probe "$TD/task.log" bash -c 'printf "worker line\n"; exit 7'
+  # finish_task 必须和 start_task 在同一个 shell 里跑：命令替换会另开子 shell，
+  # 那里 wait 不到后台任务（会得到 rc=127 的假失败）。
+  finish_task probe > "$TD/out.log" 2>&1
+  rc=$?
+  [ "$rc" -eq 7 ] \
+    && grep -Fq 'failed rc=7' "$TD/out.log" \
+    && grep -Fq '· last: [probe] worker line' "$TD/out.log"
+)
+harness_rc=$?
+ck "R2952 动态: finish_task 取真实日志尾行进失败注解" \
+  "$([ "$harness_rc" -eq 0 ] && echo 1 || echo 0)"
+if [ "$harness_rc" -ne 0 ]; then
+  echo "  harness output: $(cat "$TD/out.log" 2>/dev/null)"
+fi
+rm -rf "$TD"
 ck "long-lived scripts still execute from immutable snapshots" \
   "$(grep -Fq 'RUN_OPENCODE_SNAPSHOT' "$HERE/run-opencode.sh" && grep -Fq 'EGRESS_WATCH_SNAPSHOT' "$HERE/egress-watch.sh" && echo 1 || echo 0)"
 

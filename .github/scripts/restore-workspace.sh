@@ -19,6 +19,10 @@ RESTORE_T0=$(date +%s)
 declare -A TASK_PID=()
 declare -A TASK_T0=()
 declare -A TASK_WATCH=()
+# R2952（D2）：start_task 的 `local log` 在函数返回后不可见，finish_task 过去
+# 单独调用时读到的是全局空值/过期值，失败注解永远没有 `· last:`。日志路径
+# 必须按任务名存到全局表，心跳与收尾都从同一处取。
+declare -A TASK_LOG=()
 
 stream_filter() {  # $1 = task name; keep ::warning::/::error:: at line start
   local name="$1"
@@ -30,6 +34,7 @@ stream_filter() {  # $1 = task name; keep ::warning::/::error:: at line start
 start_task() {  # start_task <name> <log> <command...>
   local name="$1" log="$2"
   shift 2
+  TASK_LOG["$name"]="$log"
   TASK_T0["$name"]=$(date +%s)
   echo "[$name] start ($(date -u +%H:%M:%SZ))"
   # pipefail makes the subshell return the task's status, not sed/tee's.
@@ -41,7 +46,7 @@ start_task() {  # start_task <name> <log> <command...>
       kill -0 "${TASK_PID[$name]}" 2>/dev/null || break
       # R2793：只报“still running 75s”无法区分慢速下载与卡死。把该任务日志的
       # 最后一行附上（fetch-asset 每 10s/每个 range 都会更新进度）。
-      last=$(tail -n 1 "$log" 2>/dev/null | tr -d '\r' | cut -c1-180)
+      last=$(tail -n 1 "${TASK_LOG[$name]}" 2>/dev/null | tr -d '\r' | cut -c1-180)
       echo "[$name] still running $(( $(date +%s) - ${TASK_T0[$name]} ))s${last:+ · last: $last}"
     done
   ) &
@@ -60,6 +65,7 @@ finish_task() {  # finish_task <name> -> task rc
   # R2802（CI 侧）：失败时把最后一行进度带进注释。此前超时只报“exceeded”，
   # 普通失败只在日志尾部有一行 `done rc=...`，运营者看到的是笼统的“还原失败”。
   local last=""
+  local log="${TASK_LOG[$name]:-}"
   last=$(tail -n 1 "$log" 2>/dev/null | tr -d '\r' | cut -c1-300)
   if [ "$rc" = 124 ]; then
     echo "::error::[$name] exceeded its hard timeout after ${elapsed}s${last:+ · last: $last}; refusing to boot OpenCode with a half-restored environment"
