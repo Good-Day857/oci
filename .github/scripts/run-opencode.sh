@@ -287,13 +287,19 @@ HOT_SWITCH_PREF="$HOME/.config/opencode/egress-hot-switch.json"
 # must be able to override EGRESS_HOT_SWITCH=1. Missing/corrupt = no preference.
 hot_switch_pref_mode() {
   [ -s "$HOT_SWITCH_PREF" ] || { echo "none"; return 0; }
-  if grep -qE '"mode"[[:space:]]*:[[:space:]]*"on"' "$HOT_SWITCH_PREF" 2>/dev/null; then
-    echo "on"
-  elif grep -qE '"mode"[[:space:]]*:[[:space:]]*"off"' "$HOT_SWITCH_PREF" 2>/dev/null; then
-    echo "off"
-  else
-    echo "none"
+  # R3013（D8）：旧实现用 grep 在整文件任意位置找 "mode":"on|off"，
+  # 重复键（手工编辑/损坏）时会取到第一个，而桥用 JSON.parse 取最后一个：
+  # {"mode":"on","mode":"off"} 让 supervisor 认为开、菜单认为关，出口决策分叉。
+  # 改为 jq 按 JSON 解析（重复键同样最后值胜出）；解析失败或 mode 非 on/off
+  # 一律 none（fail closed），jq 缺失时也 none。
+  local mode=""
+  if command -v jq >/dev/null 2>&1; then
+    mode=$(jq -r '.mode // empty' "$HOT_SWITCH_PREF" 2>/dev/null | head -n 1)
   fi
+  case "$mode" in
+    on|off) echo "$mode" ;;
+    *) echo "none" ;;
+  esac
 }
 # Clean recovery is a one-shot boundary; it must not be extended with in-run
 # restarts. R2940: an explicit budget is no longer a hard-off — it shrinks the
