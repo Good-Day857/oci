@@ -66,6 +66,18 @@ ck "R2995 generation 单调 token 行为/生产本体仍在（门禁自保护）
      && echo 1 || echo 0)"
 run_py "python: immutable generation publish/restore" snapshot.tests.test_snapshot
 run_py "python: R2943 save/restore perf contract" snapshot.tests.test_perf_contract
+# R3023（D6）：nested slim 重建循环此前只有顶层 fetch 的静态锁，嵌套分支无
+# 行为测试。直接调用生产 _rebuild_slim() 覆盖 nested .git/HEAD/depth-1/工作树。
+run_py "python: R3023 nested slim 重建生产行为" snapshot.tests.test_restore_nested
+
+# R3023（D6）：行为测试类 + 生产 nested fetch/update-ref 循环必须一起钉住；
+# 删任一处后 run_py 仍能 Ran 1 test OK 或静态锁漏掉嵌套分支。
+ck "R3023 nested slim 重建行为/生产本体仍在（门禁自保护）" \
+  "$(grep -Fq 'def test_nested_slim_rebuild_uses_production_fetch_and_update_ref' "$HERE/snapshot/tests/test_restore_nested.py" \
+     && grep -Fq 'restore._rebuild_slim(' "$HERE/snapshot/tests/test_restore_nested.py" \
+     && grep -Fq 'git(sub, "fetch", "-q", "--depth=1", "origin", commit, timeout=60)' "$HERE/snapshot/restore.py" \
+     && grep -Fq 'git(sub, "update-ref", f"refs/heads/{branch}", commit, timeout=15)' "$HERE/snapshot/restore.py" \
+     && echo 1 || echo 0)"
 
 # R2972/R2973（D6）：行为测试模块必须和生产字面量一起被钉住，删测试类或
 # 回退白名单/重索引分支后仍全绿属门禁自保护缺口。
