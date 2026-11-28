@@ -217,5 +217,33 @@ class TarCreateExitCodeTest(unittest.TestCase):
             self._pack_with(2, "tar: ./a: file changed as we read it\n")
 
 
+class GenerationOrderTest(unittest.TestCase):
+    """R2995（D2）：同一秒的两代必须可按 generation 字符串确定先后。
+
+    snapshotctl 把 created_at/generation 都压到秒级；旧 token 是随机数，
+    ReleaseStore.valid_manifests() 在同秒时只能按随机 token 排序，可能把旧
+    包当最新包。逐字锁定 token 来自单调时钟，并用固定时钟做行为测试。
+    """
+
+    def test_token_source_is_monotonic_clock(self) -> None:
+        src = (SCRIPTS / "snapshot/capture.py").read_text(encoding="utf-8")
+        self.assertIn("time.time_ns()", src)
+        self.assertNotIn('token = f"{random.getrandbits', src)
+
+    def test_same_second_generations_sort_in_publish_order(self) -> None:
+        from snapshot.capture import make_generation
+
+        ns_values = [
+            1_760_000_000_000_000_000 + n * 1_000_000 for n in range(1, 5)
+        ]
+        with patch("snapshot.capture.time.strftime", return_value="20261128T000000Z"), \
+             patch("snapshot.capture.time.time_ns", side_effect=ns_values):
+            gens = [make_generation(None) for _ in ns_values]
+        self.assertEqual(len(set(gens)), 4, gens)
+        self.assertEqual(gens, sorted(gens), gens)
+        expected_tokens = ["001000", "002000", "003000", "004000"]
+        self.assertTrue(all(g.endswith(t) for g, t in zip(gens, expected_tokens)), gens)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

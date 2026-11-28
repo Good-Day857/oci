@@ -48,6 +48,14 @@ ck "R2985 R2959/R2960 行为测试类与方法仍在（门禁自保护）" \
      && grep -Fq 'class RefreshFingerprintsTest(unittest.TestCase):' "$HERE/snapshot/tests/test_targets_index.py" \
      && grep -Fq 'def test_branch_remote_nested_drift_reindexes' "$HERE/snapshot/tests/test_targets_index.py" \
      && echo 1 || echo 0)"
+# R2995（D2）：同秒发布的 generation 排序此前依赖随机 token，偶发把旧包当
+# 最新包。行为测试类 + 生产单调时钟字面量必须一起钉住，删任一侧都 FAIL。
+ck "R2995 generation 单调 token 行为/生产本体仍在（门禁自保护）" \
+  "$(grep -Fq 'class GenerationOrderTest(unittest.TestCase):' "$HERE/snapshot/tests/test_capture.py" \
+     && grep -Fq 'def test_same_second_generations_sort_in_publish_order' "$HERE/snapshot/tests/test_capture.py" \
+     && grep -Fq 'def test_same_second_publishes_order_by_generation_not_random_token' "$HERE/snapshot/tests/test_snapshot.py" \
+     && grep -Fq 'time.time_ns() % 1_000_000_000' "$HERE/snapshot/capture.py" \
+     && echo 1 || echo 0)"
 run_py "python: immutable generation publish/restore" snapshot.tests.test_snapshot
 run_py "python: R2943 save/restore perf contract" snapshot.tests.test_perf_contract
 

@@ -262,6 +262,20 @@ class SnapshotFlowTest(unittest.TestCase):
         self.assertTrue(any(name.startswith("snapshot.") for name in added), added)
         self.assertFalse(any(".env." in name or ".targets." in name for name in added), added)
 
+    def test_same_second_publishes_order_by_generation_not_random_token(self) -> None:
+        # R2995（D2）：两代在同一秒发布时 created_at 相同，旧随机 token 会让
+        # manifests()[0] 有时指向旧的 packed 包；generation 必须按发布顺序递增。
+        self.publish()
+        self.publish(extra_env={"SNAPSHOT_ENV_FULL_CAPTURE": "never"})
+        manifests = self.manifests()
+        self.assertEqual(len(manifests), 2, manifests)
+        self.assertEqual(
+            [m["generation"] for m in manifests],
+            sorted((m["generation"] for m in manifests), reverse=True),
+        )
+        self.assertEqual(manifests[0]["env"]["state"], "carried")
+        self.assertEqual(manifests[-1]["env"]["state"], "packed")
+
     def test_third_generation_carries_the_original_generation(self) -> None:
         self.publish()
         first = self.manifests()[0]

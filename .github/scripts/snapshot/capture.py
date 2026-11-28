@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import random
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -143,7 +142,12 @@ def make_generation(cfg: Config) -> str:
     run = os.environ.get("GITHUB_RUN_ID") or f"local{os.getpid()}"
     attempt = os.environ.get("GITHUB_RUN_ATTEMPT") or "1"
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-    token = f"{random.getrandbits(24):06x}"
+    # R2995（D2）：token 曾是 random.getrandbits(24)。同一秒发布两代时
+    # created_at/generation 的秒级 stamp 相同，ReleaseStore.valid_manifests()
+    # 只能靠这个随机 token 排序，于是「最新一代」可能是旧的 packed 包，
+    # previous 也可能选错，env/targets carry 判定随之漂移。改用纳秒时钟的
+    # 微秒段（0..999999，合法 hex）作为 token：同一秒内严格递增，排序确定。
+    token = f"{(time.time_ns() % 1_000_000_000) // 1_000:06d}"
     return f"{stamp}-r{run}-a{attempt}-{token}"
 
 
