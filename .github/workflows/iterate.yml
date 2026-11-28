@@ -168,6 +168,11 @@ jobs:
         # can change. Offline fixture; no network, no provider message.
         run: bash .github/scripts/egress-source.test.sh
 
+      - name: Self-test host tool switch
+        # R2938: tg_file_send is enabled at host launch; hot reload cannot change
+        # process env, so the export placement in run-opencode.sh is the gate.
+        run: bash .github/scripts/tg-file-tool-env.test.sh
+
       - name: Install GitHub CLI and configure git
         run: |
           set -euo pipefail

@@ -568,6 +568,10 @@ else
   else
     echo "hot reload watcher disabled (HOT_RELOAD_WATCH=${HOT_RELOAD_WATCH:-1}, node=$(command -v node >/dev/null 2>&1 && echo yes || echo no))"
   fi
+  # R2938：运营者明确要求把出站文件能力开给模型。插件侧仍默认关闭
+  # （只认 1/true/yes/on），这里只在宿主启动时显式打开，热重载不会重读进程
+  # 环境 → 下一轮启动生效，不中断当前会话。回退：显式设 TG_FILE_TOOL_ENABLED=0。
+  export TG_FILE_TOOL_ENABLED="${TG_FILE_TOOL_ENABLED:-1}"
   export EGRESS_HOT_RELOAD_PID="${HOT_RELOAD_PID:-}"
   if [ "${BUDGET:-0}" -gt 0 ] 2>/dev/null; then
     # Explicit operator budget only; the default is 0 (no timeout).
