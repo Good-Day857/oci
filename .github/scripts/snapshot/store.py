@@ -338,19 +338,28 @@ class ReleaseStore:
                 future.result()
 
     def _check_section(self, section: Section, dest_dir: Path) -> list[tuple[str, str]]:
-        bad: list[tuple[str, str]] = []
-        for part in section.parts:
+        # R2943：SHA-256 是 CPU 密集但彼此独立的校验；并行算完再按 manifest 顺序
+        # 汇总，既缩短恢复时间又不改变失败判定/报序。缺件、大小不符仍逐项 fail-closed。
+        def check(part) -> tuple[str, str] | None:
             path = dest_dir / part.name
             if not path.is_file():
-                bad.append((part.name, f"{part.name}: missing"))
-                continue
+                return (part.name, f"{part.name}: missing")
             size = path.stat().st_size
             if size != part.bytes:
-                bad.append((part.name, f"{part.name}: size {size} != {part.bytes}"))
-                continue
+                return (part.name, f"{part.name}: size {size} != {part.bytes}")
             if sha256_file(path) != part.sha256:
-                bad.append((part.name, f"{part.name}: sha256 mismatch"))
-        return bad
+                return (part.name, f"{part.name}: sha256 mismatch")
+            return None
+
+        bad_by_name: dict[str, tuple[str, str]] = {}
+        if section.parts:
+            with ThreadPoolExecutor(max_workers=min(6, len(section.parts))) as pool:
+                futures = {pool.submit(check, part): part.name for part in section.parts}
+                for future in as_completed(futures):
+                    result = future.result()
+                    if result is not None:
+                        bad_by_name[futures[future]] = result
+        return [bad_by_name[p.name] for p in section.parts if p.name in bad_by_name]
 
     # ---------------------------------------------------------------- publish
     def publish(self, manifest: Manifest, manifest_path: Path, assets: Sequence[Path]) -> None:

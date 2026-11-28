@@ -40,6 +40,7 @@ run_py() {
 run_py "python: freshness/absence/bridge guards" snapshot.tests.test_guards
 run_py "python: SQLite install/recovery + archive diagnostics" snapshot.tests.test_pack
 run_py "python: immutable generation publish/restore" snapshot.tests.test_snapshot
+run_py "python: R2943 save/restore perf contract" snapshot.tests.test_perf_contract
 
 # Static safety checks: every network leg must stay bounded.
 ck "restore-workspace streams live task output" \

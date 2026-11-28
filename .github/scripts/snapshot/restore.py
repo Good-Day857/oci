@@ -431,12 +431,15 @@ def guard_bridge_version(cfg: Config) -> None:
         log(f"bridge code freshness ok: live=r{live_num} repo=r{repo_num}")
 
 
-def _apply_branch_source(cfg: Config) -> str:
-    checkout, info = prepare_branch(cfg)
+def _apply_branch_source(cfg: Config, branch: BranchInfo | None = None) -> str:
+    # R2943：复用 restore_env 已经拿到的 freshness probe，避免重复 gh api 往返。
+    checkout, info = prepare_branch(cfg, branch)
     try:
+        started = time.monotonic()
         info = apply_branch(cfg, checkout, info)
         token_overlay(cfg, checkout)
         seed_after_apply(cfg, checkout)
+        log(f"restore timing: env-sync applied in {time.monotonic() - started:.1f}s")
         return f"env-sync ({info.commit[:12] or '?'}, age {info.age_min}min)"
     finally:
         remove_tree(cfg.path("envsync"))
@@ -450,7 +453,7 @@ def restore_env(cfg: Config) -> str:
 
     if branch_is_preferred(branch, candidates):
         try:
-            source = _apply_branch_source(cfg)
+            source = _apply_branch_source(cfg, branch)
             guard_bridge_version(cfg)
             return source
         except Exception as exc:  # noqa: BLE001

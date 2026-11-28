@@ -217,9 +217,14 @@ def _seed_fetch(cfg: Config, dest: Path) -> bool:
     return False
 
 
-def prepare(cfg: Config) -> tuple[Path, BranchInfo]:
-    """Return a local checkout containing payload/ and env-sync.json."""
-    info = probe(cfg)
+def prepare(cfg: Config, known: BranchInfo | None = None) -> tuple[Path, BranchInfo]:
+    """Return a local checkout containing payload/ and env-sync.json.
+
+    R2943: restore already probed freshness to decide whether the branch is
+    preferred.  Probing again here costs another `gh api` round trip (up to
+    30s).  Pass that result in; callers without a probe keep the old behavior.
+    """
+    info = known if known is not None else probe(cfg)
     if not info.available:
         raise SnapshotError(f"env-sync branch unavailable: {info.reason}")
     dest = cfg.path("envsync")

@@ -317,7 +317,10 @@ def cmd_snapshot(cfg: Config, args) -> int:
     _privacy_check(cfg)
 
     live_db = cfg.home / ".local/share/opencode/opencode.db"
-    if live_db.is_file():
+    # R2943：没有 WAL（或 WAL 为空）时 checkpoint 只是开一次 SQLite 连接，
+    # 在冷 HOME 上纯属浪费；sqlite backup API 拍快照时本来就会把 WAL 一起读进去。
+    wal = live_db.with_name(f"{live_db.name}-wal")
+    if live_db.is_file() and wal.is_file() and wal.stat().st_size > 0:
         try:
             import sqlite3
 
@@ -329,6 +332,8 @@ def cmd_snapshot(cfg: Config, args) -> int:
             log("sqlite WAL checkpointed")
         except Exception as exc:  # noqa: BLE001 - a busy WAL is not fatal
             warn(f"sqlite WAL checkpoint skipped: {exc}")
+    else:
+        log("sqlite WAL checkpoint skipped (no WAL)")
 
     sync_ok = False
     if not args.skip_env_sync:
@@ -362,6 +367,12 @@ def cmd_snapshot(cfg: Config, args) -> int:
     generation = make_generation(cfg)
     build = Build.create(cfg, generation)
     log(f"generation {generation} ({cfg.summary()})")
+
+    # R2943：只看总数无法定位保存耗时。各阶段打点，不改任何快照字节或门禁。
+    def phase(label: str, t0: float) -> None:
+        log(f"snapshot timing: {label} {time.monotonic() - t0:.1f}s")
+
+    phase_t0 = time.monotonic()
     env_section: Section | None = None
     env_db_section: Section | None = None
     env_source = "none"
@@ -460,6 +471,7 @@ def cmd_snapshot(cfg: Config, args) -> int:
 
         if env_section is None and targets_section is None:
             raise SnapshotError("nothing was captured (no env and no targets)")
+        phase("capture", phase_t0)
 
         manifest = Manifest(
             generation=generation,
@@ -497,6 +509,7 @@ def cmd_snapshot(cfg: Config, args) -> int:
         )
 
         # -------------------------------------------------------------- publish
+        phase_t0 = time.monotonic()
         try:
             store.publish(manifest, manifest_path, build.assets_for(manifest))
         except Exception as exc:  # noqa: BLE001
@@ -509,6 +522,7 @@ def cmd_snapshot(cfg: Config, args) -> int:
                 return 0
             return 1
 
+        phase("publish", phase_t0)
         keep = [manifest]
         for candidate in previous_manifests:
             if candidate.generation == manifest.generation:
@@ -517,10 +531,12 @@ def cmd_snapshot(cfg: Config, args) -> int:
                 break
             keep.append(candidate)
         if not args.no_prune:
+            phase_t0 = time.monotonic()
             try:
                 store.prune(keep)
             except Exception as exc:  # noqa: BLE001 - pruning is best effort
                 warn(f"prune failed: {exc}")
+            phase("prune", phase_t0)
 
         log(
             f"published generation {generation}: "
