@@ -36,8 +36,9 @@
 # Outputs:
 #   $RUNNER_TEMP/egress/upstream        direct | relay:ip:port | http:host:port
 #   $RUNNER_TEMP/egress/candidates.tsv  ordered candidates (diagnostics only;
-#                                       direct + proxyip relays; public HTTP
-#                                       only with EGRESS_ALLOW_PUBLIC_HTTP=1)
+#                                       direct + relays from EGRESS_RELAY_URL;
+#                                       public HTTP only with
+#                                       EGRESS_ALLOW_PUBLIC_HTTP=1)
 #   $RUNNER_TEMP/exit-proxy.env         HTTP_PROXY=http://127.0.0.1:8089
 #   $HOME/.config/opencode/exit-proxy.json
 #   $HOME/.config/opencode/egress-blacklist.json (persisted, 0600)
@@ -120,20 +121,16 @@ log "direct egress=${DIRECT_IP:-unknown} colo=${DIRECT_COLO:-?}"
 printf 'direct\t-\tdirect\n' >> "$EGRESS_CANDIDATES_FILE"
 
 # 2) proxyip relay entries (non-CF ASN + CF edge ports; --connect-to relays TCP)
-RELAY_SOURCE="${EGRESS_RELAY_SOURCE:-all_rep_verified.txt}"
-RELAY_URL="https://raw.githubusercontent.com/Xiaobei09/proxyip/main/data/valid/$RELAY_SOURCE"
-if curl -fsSL --retry 3 --retry-delay 2 --max-time 90 "$RELAY_URL" -o "$EGRESS_STATE_DIR/relays.txt"; then
-  # all_rep_verified is reputation-ordered. Keep the head; dedupe entries.
-  head -n 220 "$EGRESS_STATE_DIR/relays.txt" \
-    | tr -d '\r' \
-    | sed 's/#.*//' \
-    | grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}:[0-9]{1,5}$' \
-    | awk '!seen[$0]++' \
-    | while IFS= read -r hp; do printf 'relay\t%s\tproxyip\n' "$hp"; done \
-    >> "$EGRESS_CANDIDATES_FILE"
-  log "relay candidates: $(grep -c '^relay' "$EGRESS_CANDIDATES_FILE" || true) from $RELAY_SOURCE"
+# R2896: the operator-specified candidate entry URL replaces the proxyip path.
+# --noproxy '*' keeps this public list off the local CONNECT proxy, which may
+# not be up yet when selection starts.
+if curl -fsSL --noproxy '*' --retry 3 --retry-delay 2 --max-time 90 \
+     "$EGRESS_RELAY_URL" -o "$EGRESS_STATE_DIR/relays.txt"; then
+  # List order matters (reputation/country ordering); keep the head, dedupe.
+  egress_append_relay_candidates "$EGRESS_STATE_DIR/relays.txt" "$EGRESS_CANDIDATES_FILE" 220
+  log "relay candidates: $(grep -c '^relay' "$EGRESS_CANDIDATES_FILE" || true) from $EGRESS_RELAY_URL"
 else
-  log "relay source unavailable: $RELAY_URL"
+  log "relay source unavailable: $EGRESS_RELAY_URL"
 fi
 
 # 3) public HTTP CONNECT proxies are DISABLED by default. They are untrusted,
@@ -151,9 +148,8 @@ if [ "${EGRESS_ALLOW_PUBLIC_HTTP:-0}" = "1" ]; then
     f="$EGRESS_STATE_DIR/http_$i.txt"
     i=$((i + 1))
     if curl -fsSL -m 25 "$url" -o "$f.raw" 2>/dev/null; then
-      tr -d '\r' < "$f.raw" | sed 's/#.*//' \
-        | grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}:[0-9]{1,5}$' | sort -u > "$f"
-      head -n 80 "$f" | awk '!seen[$0]++' \
+      egress_normalize_hostport "$f.raw" > "$f"
+      head -n 80 "$f" \
         | while IFS= read -r hp; do printf 'http\t%s\thttp-pool\n' "$hp"; done \
         >> "$EGRESS_CANDIDATES_FILE"
       log "http source $(wc -l < "$f") entries ${url}"

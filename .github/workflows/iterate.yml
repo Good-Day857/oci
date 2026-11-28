@@ -163,6 +163,11 @@ jobs:
         # fixture with a local bare remote; no network.
         run: bash .github/scripts/env-sync-seed.test.sh
 
+      - name: Self-test egress candidate source
+        # R2896: the hot-switch pool comes from a public URL whose row format
+        # can change. Offline fixture; no network, no provider message.
+        run: bash .github/scripts/egress-source.test.sh
+
       - name: Install GitHub CLI and configure git
         run: |
           set -euo pipefail
@@ -286,6 +291,13 @@ jobs:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_PUSH_CHAT: ${{ secrets.TG_PUSH_CHAT }}
           EGRESS_ALLOW_PUBLIC_HTTP: "0"
+          # R2896/R2897 (operator: "热切换入口来源：https://zip.cm.edu.kg/all.txt"):
+          # this list produces candidates.tsv, which both the initial pick and
+          # the in-run hot switch read. direct stays candidate #1. The repo
+          # variable can override the URL for rollback. Keep this EMPTY when no
+          # variable is set: the default lives in egress-lib.sh so a TG menu
+          # preference (/proxy source) can win over it.
+          EGRESS_RELAY_URL: ${{ vars.EGRESS_RELAY_URL || '' }}
           EGRESS_BLACKLIST_ENABLED: "1"
           EGRESS_SELECT_MAX: "0"
           EGRESS_SELECT_BUDGET: "0"

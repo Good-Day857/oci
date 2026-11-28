@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# R2896: hot-switch candidate source contract.
+# candidates.tsv is written once by select-proxy.sh and read both by the initial
+# pick and by egress-rotate.sh during an in-run hot switch. If the relay feed
+# changes format (e.g. `IP:PORT#CC`) and the parser silently drops every row,
+# hot switching degrades to direct-only with no error at all. Lock the wiring
+# and the shipped parser with an offline fixture.
+set -uo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
+ROOT="$(cd "$HERE/../.." && pwd)"
+LIB="$HERE/egress-lib.sh"
+SEL="$HERE/select-proxy.sh"
+ROT="$HERE/egress-rotate.sh"
+WF="$ROOT/.github/workflows/iterate.yml"
+fail=0
+ck() { local msg="$1" rc="$2"; if [ "$rc" -eq 0 ]; then echo "PASS  $msg"; else echo "FAIL  $msg"; fail=1; fi; }
+
+# 1) Wiring: CI sets the URL, the selector fetches that exact URL and appends
+#    the parsed relays to the same candidate file the hot switch consumes.
+grep -qE 'EGRESS_RELAY_DEFAULT_URL=.*zip\.cm\.edu\.kg/all\.txt' "$LIB"
+ck "egress-lib: 默认候选入口指向 zip.cm.edu.kg/all.txt" $?
+grep -qF "EGRESS_RELAY_URL: \${{ vars.EGRESS_RELAY_URL || '' }}" "$WF"
+ck "workflow: 无仓库变量时留空，允许 TG 菜单偏好生效" $?
+grep -qE '^[[:space:]]*EGRESS_RELAY_URL:' "$WF"
+ck "workflow: EGRESS_RELAY_URL 可被仓库变量覆盖" $?
+grep -qF 'egress_relay_url_from_pref()' "$LIB"
+ck "egress-lib: 读取 /proxy source 偏好文件" $?
+grep -qF '"$EGRESS_RELAY_URL"' "$SEL"
+ck "select-proxy: 使用 EGRESS_RELAY_URL" $?
+grep -qF -- "--noproxy '*'" "$SEL"
+ck "select-proxy: 公共列表直连抓取（不经过本地 CONNECT 代理）" $?
+grep -qF 'egress_append_relay_candidates "$EGRESS_STATE_DIR/relays.txt" "$EGRESS_CANDIDATES_FILE"' "$SEL"
+ck "select-proxy: 解析结果写入 candidates.tsv" $?
+grep -qF 'done < "$EGRESS_CANDIDATES_FILE"' "$ROT"
+ck "egress-rotate: 热切换消费同一份 candidates.tsv" $?
+grep -qF 'egress-source.test.sh' "$WF"
+ck "workflow: 本门禁已接入 self-test" $?
+
+# 2) Parse the real shipped function with an offline fixture: CRLF, #CC suffix,
+#    surrounding spaces, duplicates, invalid rows. The new URL uses this exact
+#    shape, so a regression here would silently empty the hot-switch pool.
+TD=$(mktemp -d)
+trap 'rm -rf "$TD"' EXIT
+printf '1.2.3.4:443#TH\r\n5.6.7.8:8443#US\n1.2.3.4:443#TH\nbad-line\n  9.10.11.12:2053#CZ  \nnot-an-ip:443#XX\n' > "$TD/raw.txt"
+: > "$TD/candidates.tsv"
+HOME="$TD/home" EGRESS_STATE_DIR="$TD" bash -c \
+  '. "$1"; egress_append_relay_candidates "$2" "$3" 220' _ "$LIB" "$TD/raw.txt" "$TD/candidates.tsv"
+ck "egress_append_relay_candidates: 可执行" $?
+expect=$(printf 'relay\t1.2.3.4:443\tproxy-list\nrelay\t5.6.7.8:8443\tproxy-list\nrelay\t9.10.11.12:2053\tproxy-list')
+actual=$(cat "$TD/candidates.tsv")
+[ "$actual" = "$expect" ]; ck "parse: 去 #CC/CRLF/空格、去重、丢弃非法行" $?
+
+# 3) R2897: the shell must use the SAME priority as the bridge's
+#    effectiveRelaySource(): menu preference > repo variable > default.
+#    A mismatch here would make the TG command look like it worked while the
+#    next CI run silently kept fetching the old list.
+mkdir -p "$TD/home/.config/opencode"
+PREF="$TD/home/.config/opencode/egress-relay-source.json"
+printf '{"url":"https://menu.example/list.txt"}\n' > "$PREF"
+resolve_url() {
+  HOME="$TD/home" EGRESS_RELAY_URL="${1:-}" bash -c '. "$1"; printf "%s" "$EGRESS_RELAY_URL"' _ "$LIB"
+}
+[ "$(resolve_url)" = "https://menu.example/list.txt" ]
+ck "menu 偏好优先于默认值" $?
+[ "$(resolve_url https://env.example/list.txt)" = "https://menu.example/list.txt" ]
+ck "menu 偏好优先于仓库变量（与桥同口径）" $?
+rm -f "$PREF"
+[ "$(resolve_url https://env.example/list.txt)" = "https://env.example/list.txt" ]
+ck "无偏好时仓库变量生效" $?
+[ "$(resolve_url)" = "https://zip.cm.edu.kg/all.txt" ]
+ck "无偏好/无变量时回落到运营者指定入口" $?
+printf '{"url":"file:///etc/passwd"}\n' > "$PREF"
+[ "$(resolve_url https://env.example/list.txt)" = "https://env.example/list.txt" ]
+ck "非法偏好被忽略，不污染 curl" $?
+
+echo "egress-source: $([ "$fail" -eq 0 ] && echo PASS || echo FAIL)"
+exit "$fail"

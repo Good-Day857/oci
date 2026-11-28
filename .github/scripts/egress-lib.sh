@@ -39,6 +39,61 @@ EGRESS_LOCAL_PORT="${EGRESS_LOCAL_PORT:-8089}"
 # Cloudflare endpoint instead: opencode.ai is routed through the selected
 # upstream by the same rules as the real inference requests.
 EGRESS_TRACE_URL="${EGRESS_TRACE_URL:-https://opencode.ai/cdn-cgi/trace}"
+# R2896 (operator: "热切换入口来源：https://zip.cm.edu.kg/all.txt"): full URL
+# override for the candidate pool. select-proxy.sh writes that pool into
+# candidates.tsv; egress-rotate.sh consumes the same file for in-run switches.
+# R2897: TG `/proxy source <URL>` writes the same preference file the bridge
+# writes (/proxy hot pattern). Priority is menu > repo variable > default, so
+# the workflow must leave EGRESS_RELAY_URL empty unless a repo variable is set;
+# otherwise a hardcoded workflow default would shadow the menu forever.
+EGRESS_RELAY_DEFAULT_URL="${EGRESS_RELAY_DEFAULT_URL:-https://zip.cm.edu.kg/all.txt}"
+EGRESS_RELAY_PREF_FILE="${EGRESS_RELAY_PREF_FILE:-$HOME/.config/opencode/egress-relay-source.json}"
+
+egress_relay_default_url() {
+  if [ -n "${EGRESS_RELAY_SOURCE:-}" ]; then
+    printf 'https://raw.githubusercontent.com/Xiaobei09/proxyip/main/data/valid/%s\n' "$EGRESS_RELAY_SOURCE"
+  else
+    printf '%s\n' "$EGRESS_RELAY_DEFAULT_URL"
+  fi
+}
+
+# Read the TG menu preference. Reject anything but a single clean http(s) URL:
+# this value is passed straight to curl, so whitespace/newlines must never come
+# from a hand-edited preference file.
+egress_relay_url_from_pref() {
+  [ -s "$EGRESS_RELAY_PREF_FILE" ] || return 1
+  command -v jq >/dev/null 2>&1 || return 1
+  local url
+  url=$(jq -r '.url // ""' "$EGRESS_RELAY_PREF_FILE" 2>/dev/null) || return 1
+  printf '%s\n' "$url" | grep -Eq '^https?://[^[:space:]]+$' || return 1
+  printf '%s\n' "$url"
+}
+
+_egress_relay_pref_url=$(egress_relay_url_from_pref || true)
+if [ -n "$_egress_relay_pref_url" ]; then
+  EGRESS_RELAY_URL="$_egress_relay_pref_url"
+else
+  EGRESS_RELAY_URL="${EGRESS_RELAY_URL:-$(egress_relay_default_url)}"
+fi
+
+# Both proxy lists use `IP:PORT#CC` rows (CC = country). Stripping the suffix
+# inside one shared helper keeps initial selection and hot switching on exactly
+# the same parse; a format change that silently yields zero relays would
+# degrade every hot switch to direct-only.
+egress_normalize_hostport() {
+  tr -d '\r' < "$1" \
+    | sed 's/#.*//' \
+    | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' \
+    | grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}:[0-9]{1,5}$' \
+    | awk '!seen[$0]++' || true
+}
+
+# egress_append_relay_candidates <raw-list> <candidates.tsv> [limit]
+egress_append_relay_candidates() {
+  local raw="$1" out="$2" limit="${3:-220}"
+  egress_normalize_hostport "$raw" | head -n "$limit" \
+    | while IFS= read -r hp; do printf 'relay\t%s\tproxy-list\n' "$hp"; done >> "$out"
+}
 
 egress_now() { date +%s; }
 egress_iso() { date -u +%Y-%m-%dT%H:%M:%SZ; }
