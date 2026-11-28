@@ -146,8 +146,19 @@ notify_desc() {
   v=$(printf '%s' "$body" | python3 -c '
 import json
 import sys
+
+# R3020（D3）：json.loads 对重复顶层键取最后一个，而 R2987 判据是「首个
+# 顶层 description」。重复键时取 second 会让 warning/not-modified/not-found
+# 走错分支。object_pairs_hook 逐对象保留先出现的键，嵌套对象同样取首个。
+def first_wins(pairs):
+    out = {}
+    for k, v in pairs:
+        if k not in out:
+            out[k] = v
+    return out
+
 try:
-    data = json.loads(sys.stdin.read())
+    data = json.loads(sys.stdin.read(), object_pairs_hook=first_wins)
 except Exception:
     sys.exit(0)
 if not isinstance(data, dict):

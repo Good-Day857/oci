@@ -236,6 +236,10 @@ export FAKE_FAIL_TOKENS=""
 eval "$(sed -n '/^notify_desc()/,/^}$/p;/^notify_retry_after()/,/^}$/p;/^redact_notify_text()/,/^}$/p' "$SCRIPT")"
 ck "R2987: 首个顶层 description 优先于嵌套/重复键" \
   "$([ "$(notify_desc '{"ok":false,"description":"Bad Request: outer","parameters":{"description":"inner secret"}}')" = 'Bad Request: outer' ] && echo yes)"
+# R3020（D3）：JSON parser 默认对重复顶层键取最后值，会推翻 R2987「首个顶层
+# description」判据，导致 warning/not-modified/not-found 分支走错。
+ck "R3020: 重复顶层 description 取首个（与 R2987 同口径）" \
+  "$([ "$(notify_desc '{"description":"first","description":"second"}')" = 'first' ] && echo yes)"
 # R2996（D3）：嵌套对象出现在顶层 description 之前时，旧 sed 取首个键值对
 # 会把内层 secret 当错误描述，通知降级/重试分支随之走错。
 ck "R2996: 前置嵌套 description 不覆盖顶层错误描述" \
