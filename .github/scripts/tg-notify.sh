@@ -157,12 +157,19 @@ send_via() {
       return 0
     fi
 
-    desc=$(printf '%s' "$body" | sed -nE 's/.*"description":"([^"]*)".*/\1/p' | head -1)
+    # D3: 发送错误 desc 必须原文进 warning。Telegram 的 400/429 响应常见
+    # `"description": "..."`（冒号后有空格）以及描述里的 `\"`；旧判据只认
+    # 紧凑无转义形态，会把失败退化成 curl=0/http=400，运营者无法判断是
+    # HTML 非法还是键盘非法。纯 sed 实现，缺 jq 的回退路径同样生效。
+    desc=$(printf '%s' "$body" \
+      | sed -nE 's/.*"description"[[:space:]]*:[[:space:]]*"(([^"\\]|\\.)*)".*/\1/p' \
+      | head -1 \
+      | sed -e 's/\\"/"/g' -e 's/\\\\/\\/g' -e 's/\\n/ /g' -e 's/\\t/ /g')
     echo "::warning::telegram ${tag} via ${label} attempt ${attempt}/${max} failed (curl=${curl_rc}, http=${code:-?}): ${desc:-${err:-no response}}"
 
     # Telegram returns parameters.retry_after on 429. Cap the wait so the job
     # cannot stall for minutes; otherwise back off 2s, 4s.
-    ra=$(printf '%s' "$body" | sed -nE 's/.*"retry_after":([0-9]+).*/\1/p' | head -1)
+    ra=$(printf '%s' "$body" | sed -nE 's/.*"retry_after"[[:space:]]*:[[:space:]]*([0-9]+).*/\1/p' | head -1)
     if [ "${TG_NOTIFY_NO_SLEEP:-0}" = "1" ]; then
       :
     elif [ -n "$ra" ] && [ "$ra" -gt 0 ] 2>/dev/null; then

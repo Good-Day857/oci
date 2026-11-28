@@ -30,7 +30,13 @@ method=sendMessage
 case "$url" in */editMessageText) method=editMessageText ;; esac
 printf '%s\n' "$tok" >> "$FAKE_LOG"
 case " ${FAKE_FAIL_TOKENS:-} " in
-  *" $tok "*) printf '%s\n%s\n' '{"ok":false,"description":"fake failure"}' 500 ;;
+  *" $tok "*)
+    if [ -n "${FAKE_FAIL_BODY:-}" ]; then
+      printf '%s\n%s\n' "$FAKE_FAIL_BODY" 500
+    else
+      printf '%s\n%s\n' '{"ok":false,"description":"fake failure"}' 500
+    fi
+    ;;
   *)
     if [ "$method" = "editMessageText" ]; then
       if [ "${FAKE_EDIT_NOT_FOUND:-0}" = "1" ]; then
@@ -188,6 +194,16 @@ export FAKE_FAIL_TOKENS="666:bot6-token"
 run quota
 ck "R2729: 目标 Bot 发送失败时回退主 Bot" "$(printf '%s' "$out" | grep -q 'via=primary' && echo yes)"
 ck "R2729: 回退失败路径有明确 warning" "$(printf '%s' "$out" | grep -q 'falling back' && echo yes)"
+
+# R2946（D3 缺口）：Telegram 错误体里的空格与转义引号不得把 desc 吞掉。
+# 失败时 warning 必须带原文 desc，否则运营者只能看到 http=400 瞎猜原因。
+export FAKE_FAIL_TOKENS="666:bot6-token"
+export FAKE_FAIL_BODY='{"ok": false, "description": "Bad Request: can \"parse\" entities"}'
+run quota
+ck "R2946: 带空格/转义引号的 Telegram desc 原文进 warning" \
+  "$(printf '%s' "$out" | grep -q 'can "parse" entities' && echo yes)"
+ck "R2946: desc 保真不影响按 Bot 回退" "$(printf '%s' "$out" | grep -q 'via=primary' && echo yes)"
+unset FAKE_FAIL_BODY
 export FAKE_FAIL_TOKENS=""
 
 # Corrupt switch file behaves like ON (same default as the bridge).
