@@ -133,18 +133,35 @@ load_candidate() {
 # `message is not modified` / `message to edit not found` 判不出来而误重试；
 # warning 直接打印 desc 也会把回显的 token 写进公开 Actions 日志。
 notify_desc() {
+  # R2987（D3）：sed 的 `.*` 贪婪会跳到最后一个 `"description"`，嵌套/重复键
+  # 时取到内层值，判不出 not-modified/not-found。先把**首个**键换成唯一标记，
+  # 再从标记后取值，避免丢弃匹配前缀（去掉前导 `.*` 会把 `{"ok":false,` 留下）。
   printf '%s' "$1" \
-    | sed -nE 's/.*"description"[[:space:]]*:[[:space:]]*"(([^"\\]|\\.)*)".*/\1/p' \
+    | sed -E 's/"description"[[:space:]]*:[[:space:]]*"/@DESC@"/' \
+    | sed -nE 's/.*@DESC@"(([^"\\]|\\.)*)".*/\1/p' \
     | head -1 \
     | sed -e 's/\\"/"/g' -e 's/\\\\/\\/g' -e 's/\\n/ /g' -e 's/\\t/ /g'
 }
 notify_retry_after() {
-  printf '%s' "$1" | sed -nE 's/.*"retry_after"[[:space:]]*:[[:space:]]*([0-9]+).*/\1/p' | head -1
+  local v
+  # R2988（D3）：429 可能回 retry_after:3.9；旧判据只取整数 3，向下取整会
+  # 提前重试再吃一次 429。抓小数并向上取整（上限仍由调用方钳到 10s）。
+  v=$(printf '%s' "$1" \
+    | sed -E 's/"retry_after"[[:space:]]*:[[:space:]]*/@RA@/' \
+    | sed -nE 's/.*@RA@([0-9]+(\.[0-9]+)?).*/\1/p' | head -1)
+  [ -n "$v" ] || return 0
+  awk -v v="$v" 'BEGIN { n=int(v); if (v > n) n++; if (n > 10) n=10; print n }'
 }
 redact_notify_text() {
   local s="$1" tok="$2"
   s="${s//${tok}/***}"
-  printf '%s' "$s" | sed -E 's/[0-9]{8,10}:[A-Za-z0-9_-]{30,}/<telegram-token>/g'
+  # R2989（D3）：旧形态只认 8–10 位 bot id 且只防 Telegram token；第三方 token
+  # 被错误体回显时仍会进公开 Actions 日志。与 sessions 侧 log-safe.ts 同口径。
+  printf '%s' "$s" | sed -E \
+    -e 's/[0-9]{6,12}:[A-Za-z0-9_-]{30,}/<telegram-token>/g' \
+    -e 's/sk-[A-Za-z0-9_-]{16,}/<api-token>/g' \
+    -e 's/Bearer[[:space:]]+[A-Za-z0-9._-]{16,}/Bearer <bearer-token>/g' \
+    -e 's/([?&](token|key|api_key|access_token)=)[^&[:space:]]+/\1<token>/g'
 }
 
 # Send with retries through one token. Returns 0 only on Telegram ok=true.

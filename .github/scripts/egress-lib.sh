@@ -84,6 +84,10 @@ egress_relay_url_from_pref() {
   # selector 也必须忽略，否则桥回落 env/default、selector 却按超长 URL 抓取，
   # 两侧优先级判定分叉。用 C locale 逐字节量，和 ASCII URL 的 JS length 同口径。
   [ "$(LC_ALL=C printf '%s' "$url" | wc -c)" -le 512 ] || return 1
+  # R2980（D8）：jq -r 只去末尾换行，内嵌换行会保留；grep -q 只要任一行命中
+  # 就返回 0，随后整串原文被当成单个 curl 参数。桥 normalizeRelaySourceUrl()
+  # 明确拒所有空白，这里必须整串拒收，不能逐行匹配。
+  case "$url" in *[[:space:]]*) return 1 ;; esac
   printf '%s\n' "$url" | grep -Eq '^https?://[^[:space:]]+$' || return 1
   printf '%s\n' "$url"
 }

@@ -231,6 +231,17 @@ ck "R2964: desc 内 token 形态串被脱敏" \
 unset FAKE_FAIL_BODY
 export FAKE_FAIL_TOKENS=""
 
+# R2987–R2989（D3）：直接对拍三个共享助手。sed 的 s/// 取最左匹配，旧式前导
+# .* 会跳到最后一个键；retry_after 浮点必须向上取整；脱敏正则要覆盖第三方 token。
+eval "$(sed -n '/^notify_desc()/,/^}$/p;/^notify_retry_after()/,/^}$/p;/^redact_notify_text()/,/^}$/p' "$SCRIPT")"
+ck "R2987: 首个顶层 description 优先于嵌套/重复键" \
+  "$([ "$(notify_desc '{"ok":false,"description":"Bad Request: outer","parameters":{"description":"inner secret"}}')" = 'Bad Request: outer' ] && echo yes)"
+ck "R2988: retry_after 浮点向上取整并钳到 10" \
+  "$([ "$(notify_retry_after '{"parameters":{"retry_after":3.9}}')" = 4 ] && [ "$(notify_retry_after '{"retry_after":12.1}')" = 10 ] && echo yes)"
+ck "R2989: sk-/Bearer/URL token 与短 bot id 均脱敏" \
+  "$(out=$(redact_notify_text 'sk-abcdefghijklmnop1234 Bearer abcdefghijklmnop1234 123456:abcdefghijklmnopqrstuvwxyzABCDEF ?key=s3cr3ts3cr3t' dummy); \
+     case "$out" in *sk-abcdef*|*Bearer\ abcdef*) echo no;; *123456:abcdef*|*s3cr3ts3cr3t*) echo no;; *) echo yes;; esac)"
+
 # Corrupt switch file behaves like ON (same default as the bridge).
 printf '{bad' > "$OPS"
 run quota

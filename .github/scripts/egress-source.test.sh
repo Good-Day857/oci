@@ -122,12 +122,26 @@ ck "HOME 带首尾空白时仍读桥的同一偏好目录" $?
 python3 -c 'import json; print(json.dumps({"url": "https://menu.example/" + "a" * 600}))' > "$PREF"
 [ "$(resolve_url https://env.example/list.txt)" = "https://env.example/list.txt" ]
 ck "超长偏好 URL 被忽略（与桥 MAX_URL=512 同口径）" $?
+
+# R2980（D8）：jq -r 保留内嵌换行，grep -q 只要任一行命中就通过，整串原文
+# 随后被当成单个 curl 参数；桥会拒。必须整串拒收，不能逐行匹配。
+python3 -c 'import json; print(json.dumps({"url": "https://menu.example/list.txt\nhttps://evil.example/"}))' > "$PREF"
+[ "$(resolve_url https://env.example/list.txt)" = "https://env.example/list.txt" ]
+ck "内嵌换行偏好 URL 被忽略（整串拒空白）" $?
+
+# R2981（D8）：桥原来只拒 \r\n\t，内嵌空格会被 new URL() 编码后照样认作 menu；
+# shell 必须继续拒收两侧口径一致（桥侧判据由 egress-relay-source TS 用例锁定）。
+python3 -c 'import json; print(json.dumps({"url": "https://menu.example/a b/list.txt"}))' > "$PREF"
+[ "$(resolve_url https://env.example/list.txt)" = "https://env.example/list.txt" ]
+ck "内嵌空格偏好 URL 被忽略（与桥同口径）" $?
 rm -f "$PREF"
 grep -qF 'HOME="$(printf '"'"'%s'"'"' "${HOME:-}" | sed -E '"'"'s/^[[:space:]]+//; s/[[:space:]]+$//'"'"')"' "$LIB" \
   && grep -qF '[ -n "$HOME" ] || HOME=/root' "$LIB"
 ck "egress-lib: HOME trim / 空白回退 /root 与桥同口径" $?
 grep -qF '[ "$(LC_ALL=C printf '"'"'%s'"'"' "$url" | wc -c)" -le 512 ] || return 1' "$LIB"
 ck "egress-lib: 偏好 URL 512 字节上限与桥 MAX_URL 同口径" $?
+grep -qF 'case "$url" in *[[:space:]]*) return 1 ;; esac' "$LIB"
+ck "egress-lib: 偏好 URL 整串空白拒收（非逐行 grep）" $?
 
 printf '{"url":"file:///etc/passwd"}\n' > "$PREF"
 [ "$(resolve_url https://env.example/list.txt)" = "https://env.example/list.txt" ]

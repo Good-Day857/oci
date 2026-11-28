@@ -41,6 +41,13 @@ run_py "python: freshness/absence/bridge guards" snapshot.tests.test_guards
 run_py "python: SQLite install/recovery + archive diagnostics" snapshot.tests.test_pack
 run_py "python: R2959 tar rc=1 白名单门禁" snapshot.tests.test_capture
 run_py "python: R2960 pre-pack 目标索引漂移门禁" snapshot.tests.test_targets_index
+# R2985（D6）：run_py 只跑模块；删空测试类后 `Ran 0 tests` 仍返回 0。行为测试
+# 本体必须和生产字面量一起钉住，否则「门禁自保护」只锁了一半。
+ck "R2985 R2959/R2960 行为测试类与方法仍在（门禁自保护）" \
+  "$(grep -Fq 'class TarCreateExitCodeTest(unittest.TestCase):' "$HERE/snapshot/tests/test_capture.py" \
+     && grep -Fq 'class RefreshFingerprintsTest(unittest.TestCase):' "$HERE/snapshot/tests/test_targets_index.py" \
+     && grep -Fq 'def test_branch_remote_nested_drift_reindexes' "$HERE/snapshot/tests/test_targets_index.py" \
+     && echo 1 || echo 0)"
 run_py "python: immutable generation publish/restore" snapshot.tests.test_snapshot
 run_py "python: R2943 save/restore perf contract" snapshot.tests.test_perf_contract
 
@@ -135,7 +142,15 @@ TD=$(mktemp -d)
   rc_b=0; finish_task bad || rc_b=$?
   rc_s=0; finish_task slow || rc_s=$?
   [ "$rc_o" -eq 0 ] && [ "$rc_b" -eq 7 ] && [ "$rc_s" -eq 124 ] || exit 1
-  if [ "$rc_b" != 0 ] || [ "$rc_s" != 0 ]; then exit 1; fi
+  # R2986（D6）：旧 harness 自己 `exit 1` 再只检查 harness_rc!=0，是恒真的
+  # 自证循环；删掉生产 rc 汇总仍绿。这里直接 eval 生产汇总块，用它自己的
+  # exit 1 阻断启动，并断言 warning 带真实 rc。
+  # 用 stub 替代真实 finish_task：三个任务已经各自 wait 过，生产汇总块里的
+  # finish_task targets/env/toolchain 只需回放已测得的 rc。
+  finish_task() { case "$1" in targets) return "$rc_o";; env) return "$rc_b";; toolchain) return "$rc_s";; esac; }
+  rc_t=$rc_o; rc_e=$rc_b; rc_i=$rc_s
+  eval "$(sed -n '/^rc_t=0; finish_task targets/,/^fi$/p' "$HERE/restore-workspace.sh")"
+  echo "ORCH_REACHED_POST_SUMMARY"
 ) > "$TD/orch.out" 2>&1
 harness_rc=$?
 grep -Fq '::error::[bad] failed rc=7' "$TD/orch.out" \
@@ -143,9 +158,12 @@ grep -Fq '::error::[bad] failed rc=7' "$TD/orch.out" \
   && grep -Fq '::error::[slow] exceeded its hard timeout' "$TD/orch.out" \
   && grep -Eq '· last: \[slow\] slow line' "$TD/orch.out"
 annotation_rc=$?
-ck "R2968 编排级: 三任务并行 rc 汇总 + 失败注解含 task/rc/elapsed/last" \
-  "$([ "$harness_rc" -ne 0 ] && [ "$annotation_rc" -eq 0 ] && echo 1 || echo 0)"
-if [ "$harness_rc" -eq 0 ] || [ "$annotation_rc" -ne 0 ]; then
+grep -Fq 'parallel setup failed (targets rc=0 env rc=7 toolchain rc=124)' "$TD/orch.out" \
+  && ! grep -Fq 'ORCH_REACHED_POST_SUMMARY' "$TD/orch.out"
+summary_rc=$?
+ck "R2968/R2986 编排级: 生产 rc 汇总阻断启动 + 失败注解含 task/rc/elapsed/last" \
+  "$([ "$harness_rc" -ne 0 ] && [ "$annotation_rc" -eq 0 ] && [ "$summary_rc" -eq 0 ] && echo 1 || echo 0)"
+if [ "$harness_rc" -eq 0 ] || [ "$annotation_rc" -ne 0 ] || [ "$summary_rc" -ne 0 ]; then
   echo "  orchestration harness output: $(cat "$TD/orch.out" 2>/dev/null)"
 fi
 rm -rf "$TD"
