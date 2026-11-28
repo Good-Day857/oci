@@ -206,9 +206,44 @@ fi
 # R2618: no default per-round timeout. The old 600s budget killed a
 # healthy, still-working turn every 10 minutes and relayed a new run.
 # 0 = run until OpenCode exits or the egress watcher sees a verified
-# quota 429 (R2620: the first one ends the round); the job-level
-# timeout-minutes: 360 remains the hard safety cap.
+# quota 429 (R2620: the first one ends the round).
 BUDGET="${BUDGET_SECONDS:-0}"
+case "$BUDGET" in ''|*[!0-9]*) BUDGET=0 ;; esac
+# R2940（运营者：CI job 6h 硬上限不得触发；显式时长限制时仍允许热切换）：
+# 旧实现把 BUDGET 当成**每次 attempt** 的 timeout，热切换 exec 后重新计时，长轮次
+# 会一路顶到 workflow 的 timeout-minutes: 360。这里改成整轮唯一的绝对截止时间：
+# 首次进入计算一次并 export，exec 重启沿用同一时间戳；每次 opencode 只用剩余时间。
+# 内部上限比 job 硬上限少留一段收尾窗口，避免快照/接力正在写时被 SIGKILL。
+CI_JOB_HARD_CAP_SECONDS=21600
+RUN_OPENCODE_EXIT_MARGIN="${RUN_OPENCODE_EXIT_MARGIN:-600}"
+case "$RUN_OPENCODE_EXIT_MARGIN" in ''|*[!0-9]*) RUN_OPENCODE_EXIT_MARGIN=600 ;; esac
+if [ "$RUN_OPENCODE_EXIT_MARGIN" -ge "$CI_JOB_HARD_CAP_SECONDS" ]; then
+  RUN_OPENCODE_EXIT_MARGIN=600
+fi
+if [ -n "${RUN_OPENCODE_DEADLINE:-}" ] 2>/dev/null \
+   && case "$RUN_OPENCODE_DEADLINE" in ''|*[!0-9]*) false ;; *) true ;; esac; then
+  : # 热切换后的 exec：沿用首次进入时算出的绝对截止时间
+else
+  _deadline_window=$((CI_JOB_HARD_CAP_SECONDS - RUN_OPENCODE_EXIT_MARGIN))
+  [ "$_deadline_window" -lt 60 ] && _deadline_window=60
+  if [ "$BUDGET" -gt 0 ] && [ "$BUDGET" -lt "$_deadline_window" ]; then
+    _deadline_window=$BUDGET
+  fi
+  RUN_OPENCODE_DEADLINE=$(( $(date +%s) + _deadline_window ))
+fi
+export RUN_OPENCODE_DEADLINE
+if [ "${RUN_OPENCODE_HOT_ATTEMPT:-0}" = "0" ] && [ -n "${GITHUB_ENV:-}" ]; then
+  echo "RUN_OPENCODE_DEADLINE=$RUN_OPENCODE_DEADLINE" >> "$GITHUB_ENV"
+fi
+say "run deadline: epoch=$RUN_OPENCODE_DEADLINE budget=${BUDGET}s job_cap=${CI_JOB_HARD_CAP_SECONDS}s exit_margin=${RUN_OPENCODE_EXIT_MARGIN}s"
+# 给所有 timeout / 热切换闸共用同一个剩余时间口径，避免各处自行 date +%s 漂移。
+remaining_seconds() {
+  local now rem
+  now=$(date +%s)
+  rem=$(( ${RUN_OPENCODE_DEADLINE:-0} - now ))
+  [ "$rem" -lt 0 ] && rem=0
+  printf '%s' "$rem"
+}
 # ── R2884/R2894: opt-in hot egress switch ────────────────────────────────
 # Hot mode replaces "end this CI round -> relay -> select a new egress" with
 # "rotate the local proxy's upstream -> restart only the OpenCode process in
@@ -243,11 +278,12 @@ hot_switch_pref_mode() {
     echo "none"
   fi
 }
-# Clean recovery and explicit per-round budgets are one-shot boundaries; do not
-# extend them with in-run restarts.
+# Clean recovery is a one-shot boundary; it must not be extended with in-run
+# restarts. R2940: an explicit budget is no longer a hard-off — it shrinks the
+# absolute deadline above, and hot switching stays available while REMAIN is
+# larger than the rotation gate (the budget cannot be reset by exec).
 HOT_SWITCH_HARD_OFF=0
 if [ "${CI_RECOVERY:-0}" = "1" ]; then HOT_SWITCH_HARD_OFF=1; fi
-if [ "${BUDGET:-0}" -gt 0 ] 2>/dev/null; then HOT_SWITCH_HARD_OFF=1; fi
 hot_switch_enabled() {
   [ "$HOT_SWITCH_HARD_OFF" = "1" ] && return 1
   case "$(hot_switch_pref_mode)" in
@@ -271,6 +307,13 @@ HOT_SWITCH_MAX="${EGRESS_HOT_SWITCH_MAX:-3}"
 case "$HOT_SWITCH_MAX" in ''|*[!0-9]*) HOT_SWITCH_MAX=3 ;; esac
 HOT_SWITCH_TIMEOUT="${EGRESS_HOT_SWITCH_TIMEOUT:-180}"
 case "$HOT_SWITCH_TIMEOUT" in ''|*[!0-9]*) HOT_SWITCH_TIMEOUT=180 ;; esac
+# R2940：轮换本身 + 新 attempt 启动都要留在绝对截止时间内。闸值至少比轮换超时多 60s。
+HOT_SWITCH_GATE_MARGIN="${RUN_OPENCODE_HOT_SWITCH_MARGIN:-240}"
+case "$HOT_SWITCH_GATE_MARGIN" in ''|*[!0-9]*) HOT_SWITCH_GATE_MARGIN=240 ;; esac
+if [ "$HOT_SWITCH_GATE_MARGIN" -lt "$((HOT_SWITCH_TIMEOUT + 60))" ]; then
+  HOT_SWITCH_GATE_MARGIN=$((HOT_SWITCH_TIMEOUT + 60))
+fi
+export HOT_SWITCH_GATE_MARGIN
 HOT_COUNT_FILE="$EGRESS_DIR/hot-switch.count"
 HOT_COUNT=$(cat "$HOT_COUNT_FILE" 2>/dev/null || echo 0)
 case "$HOT_COUNT" in ''|*[!0-9]*) HOT_COUNT=0 ;; esac
@@ -279,7 +322,7 @@ case "$HOT_ATTEMPT" in ''|*[!0-9]*) HOT_ATTEMPT=0 ;; esac
 if [ "$HOT_SWITCH_MODE" = "1" ]; then
   echo "hot egress switch: enabled (source=$(hot_switch_source), attempt=$HOT_ATTEMPT/$HOT_SWITCH_MAX, timeout=${HOT_SWITCH_TIMEOUT}s)"
 else
-  echo "hot egress switch: disabled (source=$(hot_switch_source), EGRESS_HOT_SWITCH_RAW=${HOT_SWITCH_ENV_RAW:-0}, budget=${BUDGET:-0}, recovery=${CI_RECOVERY:-0})"
+  echo "hot egress switch: disabled (source=$(hot_switch_source), EGRESS_HOT_SWITCH_RAW=${HOT_SWITCH_ENV_RAW:-0}, remain=$(remaining_seconds)s, deadline=$RUN_OPENCODE_DEADLINE, recovery=${CI_RECOVERY:-0})"
 fi
 SID=""
 # Option C receives the exact session this run opens, so it never
@@ -584,14 +627,18 @@ else
   # 环境 → 下一轮启动生效，不中断当前会话。回退：显式设 TG_FILE_TOOL_ENABLED=0。
   export TG_FILE_TOOL_ENABLED="${TG_FILE_TOOL_ENABLED:-1}"
   export EGRESS_HOT_RELOAD_PID="${HOT_RELOAD_PID:-}"
-  if [ "${BUDGET:-0}" -gt 0 ] 2>/dev/null; then
-    # Explicit operator budget only; the default is 0 (no timeout).
-    TERM=xterm-256color timeout --signal=TERM --kill-after=30s "$BUDGET" \
-      opencode "${ARGS[@]}" --print-logs </dev/null >>"$RUN_LOG" 2>&1
+  # R2940：无论是否显式 BUDGET，都只跑绝对截止时间内剩下的秒数。热切换 exec
+  # 后不会重置；剩余时间用尽时按预算到期的正常轮次收尾，不硬杀 job。
+  RUN_REMAIN=$(remaining_seconds)
+  if [ "$RUN_REMAIN" -le 0 ]; then
+    say "absolute run deadline already reached before opencode start; ending this round normally"
+    RC=124
   else
-    TERM=xterm-256color opencode "${ARGS[@]}" --print-logs </dev/null >>"$RUN_LOG" 2>&1
+    say "opencode attempt: remaining=${RUN_REMAIN}s (deadline=$RUN_OPENCODE_DEADLINE)"
+    TERM=xterm-256color timeout --signal=TERM --kill-after=30s "$RUN_REMAIN" \
+      opencode "${ARGS[@]}" --print-logs </dev/null >>"$RUN_LOG" 2>&1
+    RC=$?
   fi
-  RC=$?
 fi
 # ── R2895: hot-switch completion card ───────────────────────────────────
 # A hot switch rotates the upstream in place, so the round-end card never runs.
@@ -661,8 +708,14 @@ if [ "$HOT_SWITCH_MODE" = "1" ] && [ -n "$hot_switch_reason" ] && [ "$HOT_COUNT"
 fi
 HOT_SWITCH_EFFECTIVE=0
 if hot_switch_enabled; then HOT_SWITCH_EFFECTIVE=1; fi
-if [ "$HOT_SWITCH_EFFECTIVE" = "1" ] && [ -n "$hot_switch_reason" ] && [ "$HOT_COUNT" -lt "$HOT_SWITCH_MAX" ]; then
-  say "hot switch: reason=$hot_switch_reason attempt=$((HOT_COUNT + 1))/$HOT_SWITCH_MAX; rotating egress without ending the CI round"
+# R2940：热切换只能用绝对截止时间里的剩余额度。闸值大于轮换超时，防止换完出口
+# 立刻撞上 job 硬上限（这正是「显式预算下仍可热切换，但不能无限延长」的边界）。
+HOT_SWITCH_REMAIN=$(remaining_seconds)
+HOT_SWITCH_TIME_OK=0
+if [ "$HOT_SWITCH_REMAIN" -gt "$HOT_SWITCH_GATE_MARGIN" ]; then HOT_SWITCH_TIME_OK=1; fi
+if [ "$HOT_SWITCH_EFFECTIVE" = "1" ] && [ -n "$hot_switch_reason" ] \
+   && [ "$HOT_COUNT" -lt "$HOT_SWITCH_MAX" ] && [ "$HOT_SWITCH_TIME_OK" = "1" ]; then
+  say "hot switch: reason=$hot_switch_reason attempt=$((HOT_COUNT + 1))/$HOT_SWITCH_MAX remain=${HOT_SWITCH_REMAIN}s gate=${HOT_SWITCH_GATE_MARGIN}s; rotating egress without ending the CI round"
   # The watcher is the only other stop/blacklist writer. It already exited on a
   # quota stop; for a manual request it is still tailing, so stop it first.
   # Kill its `tail -F` child too, otherwise it lingers until the next log line.
@@ -738,10 +791,14 @@ if [ "$HOT_SWITCH_EFFECTIVE" = "1" ] && [ -n "$hot_switch_reason" ] && [ "$HOT_C
     printf '%s\n' "manual egress hot switch failed (rc=$ROTATE_RC); ending this round so the next run re-selects an egress" > "$EGRESS_DIR/stop"
   fi
 elif [ "$HOT_SWITCH_EFFECTIVE" = "1" ] && [ -n "$hot_switch_reason" ]; then
-  # Budget exhausted: the next run must select a fresh egress through the
-  # normal relay path. A quota stop already carries its marker; a manual
-  # request has none, so drop it and let the round end normally.
-  say "hot switch: budget exhausted (count=$HOT_COUNT/$HOT_SWITCH_MAX, reason=$hot_switch_reason); falling back to the normal round-end/relay path"
+  # 次数用尽或绝对截止时间只剩收尾窗口：下一次 CI run 通过 relay 重新选出口。
+  # A quota stop already carries its marker; a manual request has none, so
+  # drop it and let the round end normally.
+  if [ "$HOT_SWITCH_TIME_OK" != "1" ]; then
+    say "hot switch: skipped (remain=${HOT_SWITCH_REMAIN}s <= gate=${HOT_SWITCH_GATE_MARGIN}s, deadline=$RUN_OPENCODE_DEADLINE); falling back to the normal round-end/relay path"
+  else
+    say "hot switch: attempt limit reached (count=$HOT_COUNT/$HOT_SWITCH_MAX, reason=$hot_switch_reason); falling back to the normal round-end/relay path"
+  fi
   rm -f "$EGRESS_DIR/hot-switch.request" 2>/dev/null || true
 elif [ "$HOT_SWITCH_EFFECTIVE" != "1" ] && [ -f "$EGRESS_DIR/hot-switch.request" ]; then
   # R2894: the menu was toggled off after a manual request was written. Drop
@@ -966,10 +1023,11 @@ else
 fi
 echo "exit_code=$RC" >> "$GITHUB_OUTPUT"
 if [ "$RC" -eq 124 ] || [ "$RC" -eq 137 ] || [ "$RC" -eq 143 ]; then
-  # R2618: only an explicitly requested budget can time out. That is a
+  # R2618/R2940: an explicit budget or the internal safety deadline is a
   # deliberate round boundary, not a failed 429 round: end normally and
-  # let the relay policy start the next round.
-  echo "opencode hit the explicit budget; ending this round normally."
+  # let the relay policy start the next round. It must never reach the job
+  # timeout-minutes: 360 hard cap.
+  echo "opencode hit the absolute run deadline (budget=$BUDGET, deadline=$RUN_OPENCODE_DEADLINE); ending this round normally."
   echo "budget_timeout=true" >> "$GITHUB_OUTPUT"
   exit 0
 fi

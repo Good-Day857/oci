@@ -178,6 +178,11 @@ jobs:
         # from its historical front/pinned. Offline static gate; no network.
         run: bash .github/scripts/unbound-startup.test.sh
 
+      - name: Self-test absolute run deadline
+        # R2940: the 6h job hard cap must never fire; an explicit budget shrinks
+        # the absolute deadline but still permits hot switching. Offline; no network.
+        run: bash .github/scripts/runtime-deadline.test.sh
+
       - name: Install GitHub CLI and configure git
         run: |
           set -euo pipefail
