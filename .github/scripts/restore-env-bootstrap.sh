@@ -368,6 +368,21 @@ for n, bid, envp, tok, env_tok in legacy:
     else:
         print(f"bot{n} secret env written")
 
+# R3022（D4）：env 是逐行 KEY=VALUE；TG_BOTS_EXTRA 直接来自 JSON secret，
+# 旧实现把 label/token/allowedChat/pushChat 原样写盘。控制字符（尤其换行）
+# 会伪造出第二行 TG_BOT_TOKEN / TG_ALLOWED_CHAT：桥 readEnvFile 逐行赋值且
+# 最后一行胜出，注册表去重却只看第一条 token，于是实际轮询凭据/白名单与
+# 登记表分叉（可静默丢 Bot 或越权放行 chat）。与 add-bots 的 R3003 共用
+# 同一判据，写盘前 fail closed。
+ENV_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+def env_value_safe(value, field, bid):
+    s = str(value)
+    if ENV_CONTROL_RE.search(s):
+        print(f"::error::bot {bid}: {field} contains control characters; env values must be single-line")
+        raise SystemExit(1)
+    return s
+
 raw = os.environ.get("TG_BOTS_EXTRA", "").strip()
 if raw:
     try:
@@ -388,8 +403,11 @@ if raw:
             continue
         file_id = bid[3:] if bid.startswith("bot") and len(bid) > 3 else bid
         envp = os.path.expanduser(item.get("envFile") or f"{home}/.config/opencode/tg-bot{file_id}.env")
-        label = str(item.get("label") or bid)
-        write_env(envp, str(item["token"]).strip(), str(item.get("allowedChat") or allowed), str(item.get("pushChat") or push), label)
+        label = env_value_safe(item.get("label") or bid, "label", bid)
+        token = env_value_safe(str(item["token"]).strip(), "token", bid)
+        allowed_chat = env_value_safe(str(item.get("allowedChat") or allowed), "allowedChat", bid)
+        push_chat = env_value_safe(str(item.get("pushChat") or push), "pushChat", bid)
+        write_env(envp, token, allowed_chat, push_chat, label)
         entry = {"id": bid, "label": label, "envFile": envp, "noFallback": True}
         # R2549：允许一次性接入多个 Bot 时显式指定队列卡归属；缺省由 put() 设为 False。
         if isinstance(item.get("queueCardOwner"), bool):
