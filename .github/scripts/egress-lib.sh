@@ -101,11 +101,14 @@ egress_relay_url_from_pref() {
   command -v jq >/dev/null 2>&1 || return 1
   local url
   # R2998：控制字符（尤其 NUL）必须在 jq 侧判定，不能等 bash 命令替换吞掉。
+  # R3025（D8）：jq length 数 Unicode 码点、桥 s.length 数 UTF-16 码元，二者
+  # 都与 selector 的 wc -c 字节口径不同；统一用 utf8bytelength，CJK/emoji
+  # 不再出现「菜单显示换源成功、实际仍抓旧列表」。
   url=$(jq -r '
     (.url // "") as $u
     | ($u | gsub("^[\\s]+|[\\s]+$"; "")) as $t
     | if ($t | type) == "string"
-         and ($t | length) <= 512
+         and ($t | utf8bytelength) <= 512
          and (($t | test("[\u0000-\u0020\u007f]") | not))
          and ($t | test("^https?://[^\\s]+$"))
       then $t else empty end

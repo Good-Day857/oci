@@ -123,6 +123,15 @@ python3 -c 'import json; print(json.dumps({"url": "https://menu.example/" + "a" 
 [ "$(resolve_url https://env.example/list.txt)" = "https://env.example/list.txt" ]
 ck "超长偏好 URL 被忽略（与桥 MAX_URL=512 同口径）" $?
 
+# R3025（D8）：jq length 数 Unicode 码点、桥原 s.length 数 UTF-16 码元，
+# 二者都和 selector 的字节口径不同。CJK/emoji 超长偏好必须同样被忽略。
+python3 -c 'import json; print(json.dumps({"url": "https://menu.example/" + "中" * 200}))' > "$PREF"
+[ "$(resolve_url https://env.example/list.txt)" = "https://env.example/list.txt" ]
+ck "CJK 超长偏好 URL 被忽略（与桥 UTF-8 字节上限同口径）" $?
+python3 -c 'import json; print(json.dumps({"url": "https://menu.example/" + "😀" * 150}))' > "$PREF"
+[ "$(resolve_url https://env.example/list.txt)" = "https://env.example/list.txt" ]
+ck "emoji 超长偏好 URL 被忽略（与桥 UTF-8 字节上限同口径）" $?
+
 # R2980（D8）：jq -r 保留内嵌换行，grep -q 只要任一行命中就通过，整串原文
 # 随后被当成单个 curl 参数；桥会拒。必须整串拒收，不能逐行匹配。
 python3 -c 'import json; print(json.dumps({"url": "https://menu.example/list.txt\nhttps://evil.example/"}))' > "$PREF"

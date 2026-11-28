@@ -294,7 +294,9 @@ hot_switch_pref_mode() {
   # 一律 none（fail closed），jq 缺失时也 none。
   local mode=""
   if command -v jq >/dev/null 2>&1; then
-    mode=$(jq -r '.mode // empty' "$HOT_SWITCH_PREF" 2>/dev/null | head -n 1)
+    # R3026（D8）：head -n 1 会把 "on\nfoo" 截成 on，而桥 trim 后反认 none；
+    # 桥现只认严格 on/off，这里也必须整串判定，不能截断多行值。
+    mode=$(jq -r '.mode // empty' "$HOT_SWITCH_PREF" 2>/dev/null)
   fi
   case "$mode" in
     on|off) echo "$mode" ;;
