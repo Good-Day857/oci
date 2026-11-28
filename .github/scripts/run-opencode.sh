@@ -224,12 +224,29 @@ if [ -n "${RUN_OPENCODE_DEADLINE:-}" ] 2>/dev/null \
    && case "$RUN_OPENCODE_DEADLINE" in ''|*[!0-9]*) false ;; *) true ;; esac; then
   : # 热切换后的 exec：沿用首次进入时算出的绝对截止时间
 else
+  _deadline_now=$(date +%s)
   _deadline_window=$((CI_JOB_HARD_CAP_SECONDS - RUN_OPENCODE_EXIT_MARGIN))
   [ "$_deadline_window" -lt 60 ] && _deadline_window=60
   if [ "$BUDGET" -gt 0 ] && [ "$BUDGET" -lt "$_deadline_window" ]; then
     _deadline_window=$BUDGET
   fi
-  RUN_OPENCODE_DEADLINE=$(( $(date +%s) + _deadline_window ))
+  RUN_OPENCODE_DEADLINE=$(( _deadline_now + _deadline_window ))
+  # R2945：job 的 timeout-minutes: 360 从 **job 启动** 计，而本脚本从 checkout/
+  # restore/选出口之后才开始。workflow 已记录 PRE_OPENCODE_T0，必须拿它锚定
+  # 硬上限，否则前置阶段耗时 > exit_margin 时我们的“正常收尾”会晚于 GitHub SIGKILL。
+  # 只在 T0 合法且落在本轮 6h 窗口内时采信，防止陈旧/未来时间戳把 deadline 拉到过去。
+  case "${PRE_OPENCODE_T0:-}" in
+    ''|*[!0-9]*) ;;
+    *)
+      if [ "$PRE_OPENCODE_T0" -le "$_deadline_now" ] \
+         && [ $(( _deadline_now - PRE_OPENCODE_T0 )) -lt "$CI_JOB_HARD_CAP_SECONDS" ]; then
+        _job_deadline=$(( PRE_OPENCODE_T0 + CI_JOB_HARD_CAP_SECONDS - RUN_OPENCODE_EXIT_MARGIN ))
+        if [ "$_job_deadline" -lt "$RUN_OPENCODE_DEADLINE" ]; then
+          RUN_OPENCODE_DEADLINE=$_job_deadline
+        fi
+      fi
+      ;;
+  esac
 fi
 export RUN_OPENCODE_DEADLINE
 if [ "${RUN_OPENCODE_HOT_ATTEMPT:-0}" = "0" ] && [ -n "${GITHUB_ENV:-}" ]; then

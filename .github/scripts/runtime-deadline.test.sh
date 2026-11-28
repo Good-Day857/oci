@@ -22,8 +22,14 @@ grep -qF 'CI_JOB_HARD_CAP_SECONDS=21600' "$SCRIPT"
 ck "脚本用与 workflow 对齐的内部硬上限" $?
 grep -qF 'RUN_OPENCODE_EXIT_MARGIN="${RUN_OPENCODE_EXIT_MARGIN:-600}"' "$SCRIPT"
 ck "内部截止时间给收尾阶段留 10 分钟" $?
-grep -qF 'RUN_OPENCODE_DEADLINE=$(( $(date +%s) + _deadline_window ))' "$SCRIPT"
+grep -qF 'RUN_OPENCODE_DEADLINE=$(( _deadline_now + _deadline_window ))' "$SCRIPT"
 ck "首次进入只计算一次绝对截止时间" $?
+grep -qF 'case "${PRE_OPENCODE_T0:-}" in' "$SCRIPT"
+grep -qF '_job_deadline=$(( PRE_OPENCODE_T0 + CI_JOB_HARD_CAP_SECONDS - RUN_OPENCODE_EXIT_MARGIN ))' "$SCRIPT"
+grep -qF 'if [ "$_job_deadline" -lt "$RUN_OPENCODE_DEADLINE" ]; then' "$SCRIPT"
+ck "R2945: 6h 硬上限按 job 起点 PRE_OPENCODE_T0 锚定并取更早值" $?
+grep -qF '_deadline_now=$(date +%s)' "$SCRIPT"
+ck "R2945: 前置阶段耗时不吞掉脚本起点口径（先取 now 再比较）" $?
 grep -qF 'export RUN_OPENCODE_DEADLINE' "$SCRIPT"
 ck "绝对截止时间跨热切换 exec 延续" $?
 grep -qF 'remaining_seconds()' "$SCRIPT"
@@ -61,7 +67,7 @@ extract_remaining() { sed -n '/^remaining_seconds()/,/^}/p' "$SCRIPT"; }
 extract_gate() { sed -n '/^HOT_SWITCH_TIMEOUT=/,/^export HOT_SWITCH_GATE_MARGIN/p' "$SCRIPT"; }
 
 BUDGET_DEADLINE=$(
-  unset RUN_OPENCODE_DEADLINE RUN_OPENCODE_EXIT_MARGIN RUN_OPENCODE_HOT_ATTEMPT GITHUB_ENV
+  unset RUN_OPENCODE_DEADLINE RUN_OPENCODE_EXIT_MARGIN RUN_OPENCODE_HOT_ATTEMPT GITHUB_ENV PRE_OPENCODE_T0
   BUDGET=1800
   eval "$(extract_deadline)"
   printf '%s' "$RUN_OPENCODE_DEADLINE"
@@ -71,13 +77,41 @@ NOW=$(date +%s)
 ck "显式预算 1800s → 绝对截止时间 now+1800（不是 per-attempt）" $?
 
 DEFAULT_DEADLINE=$(
-  unset RUN_OPENCODE_DEADLINE RUN_OPENCODE_EXIT_MARGIN RUN_OPENCODE_HOT_ATTEMPT GITHUB_ENV
+  unset RUN_OPENCODE_DEADLINE RUN_OPENCODE_EXIT_MARGIN RUN_OPENCODE_HOT_ATTEMPT GITHUB_ENV PRE_OPENCODE_T0
   BUDGET=0
   eval "$(extract_deadline)"
   printf '%s' "$RUN_OPENCODE_DEADLINE"
 )
 [ "$DEFAULT_DEADLINE" -ge "$((NOW + 20998))" ] && [ "$DEFAULT_DEADLINE" -le "$((NOW + 21001))" ]
 ck "无显式预算 → now+21000s，早于 6h 硬上限 600s" $?
+
+# R2945：用固定时钟跑现役脚本的抽取块，验证 job 起点锚定而非脚本启动锚定。
+# date 函数只替换 +%s 调用，eval 的抽取块本身仍是唯一实现。
+deadline_at() {
+  (
+    local fake_now="$1" fake_t0="$2" fake_budget="$3"
+    date() { printf '%s\n' "$fake_now"; }
+    unset RUN_OPENCODE_DEADLINE RUN_OPENCODE_EXIT_MARGIN RUN_OPENCODE_HOT_ATTEMPT GITHUB_ENV PRE_OPENCODE_T0
+    BUDGET="$fake_budget"
+    [ "$fake_t0" = "-" ] || PRE_OPENCODE_T0="$fake_t0"
+    eval "$(extract_deadline)"
+    printf '%s' "$RUN_OPENCODE_DEADLINE"
+  )
+}
+FAKE_NOW=1800000000
+ANCHORED=$(deadline_at "$FAKE_NOW" "$((FAKE_NOW - 600))" 0)
+[ "$ANCHORED" -eq "$((FAKE_NOW - 600 + 21600 - 600))" ]
+ck "R2945: PRE_OPENCODE_T0=now-600 → deadline 锚到 job 起点+21000（提前 600s）" $?
+BUDGET_SMALL=$(deadline_at "$FAKE_NOW" "$((FAKE_NOW - 600))" 1800)
+[ "$BUDGET_SMALL" -eq "$((FAKE_NOW + 1800))" ]
+ck "R2945: 显式预算更短时取更早值，不让 job 锚点延长本轮" $?
+STALE_T0=$(deadline_at "$FAKE_NOW" "$((FAKE_NOW - 21600))" 0)
+[ "$STALE_T0" -eq "$((FAKE_NOW + 21000))" ]
+ck "R2945: 陈旧 T0（已到 6h）被忽略，不把 deadline 拉到过去" $?
+FUTURE_T0=$(deadline_at "$FAKE_NOW" "$((FAKE_NOW + 60))" 0)
+INVALID_T0=$(deadline_at "$FAKE_NOW" "not-a-epoch" 0)
+[ "$FUTURE_T0" -eq "$((FAKE_NOW + 21000))" ] && [ "$INVALID_T0" -eq "$((FAKE_NOW + 21000))" ]
+ck "R2945: 未来/非法 T0 被忽略，回落到脚本起点口径" $?
 
 eval "$(extract_remaining)"
 RUN_OPENCODE_DEADLINE=$(( $(date +%s) - 1 ))
@@ -94,6 +128,24 @@ ck "剩余时间按当前时刻计算（不缓存、不重置）" $?
   [ "$HOT_SWITCH_GATE_MARGIN" -gt "$HOT_SWITCH_TIMEOUT" ] || exit 1
 )
 ck "热切换闸值大于轮换超时（换完还有时间跑）" $?
+
+# 固定剩余时间跑现役闸值块：时间不足必须关热切换并回落 relay。
+extract_gate_decision() { sed -n '/^HOT_SWITCH_TIME_OK=0/,/^if \[ "$HOT_SWITCH_EFFECTIVE"/p' "$SCRIPT" | sed '$d'; }
+gate_ok_at() {
+  (
+    local remain="$1"
+    HOT_SWITCH_GATE_MARGIN=240
+    HOT_SWITCH_REMAIN="$remain"
+    eval "$(extract_gate_decision)"
+    printf '%s' "$HOT_SWITCH_TIME_OK"
+  )
+}
+[ "$(gate_ok_at 239)" = "0" ] && [ "$(gate_ok_at 241)" = "1" ]
+ck "R2945: 剩余时间不足闸值 → 热切换关闭（回落 relay）" $?
+grep -qF 'if [ "$HOT_SWITCH_TIME_OK" != "1" ]; then' "$SCRIPT"
+grep -qF 'HOT_SWITCH_GATE_MARGIN}s, deadline=$RUN_OPENCODE_DEADLINE); falling back' "$SCRIPT"
+grep -qF 'rm -f "$EGRESS_DIR/hot-switch.request"' "$SCRIPT"
+ck "R2945: 时间不足分支记录回落原因并清理未消费请求" $?
 
 if [ "$fail" -eq 0 ]; then
   echo "runtime-deadline: PASS ($total checks)"
