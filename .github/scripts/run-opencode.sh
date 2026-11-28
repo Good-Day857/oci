@@ -286,7 +286,15 @@ SID=""
 # guesses a different front/pinned target from restored state.
 RESUME_SID=""
 if [ -f "$HOME/.config/opencode/tg-chats.json" ]; then
-  SID=$(jq -r '.front // empty' "$HOME/.config/opencode/tg-chats.json" 2>/dev/null || true)
+  # R2939: unbound Bot 不指定会话——历史 front 不能变成宿主 --session，
+  # 也不能被 Option C 当作 resume-once 目标（桥侧同样有 sessionMode 闸门）。
+  UNBOUND=$(jq -r '.sessionMode // empty' "$HOME/.config/opencode/tg-chats.json" 2>/dev/null || true)
+  if [ "$UNBOUND" = "unbound" ]; then
+    SID=""
+    say "bot sessionMode=unbound: no --session derived from front"
+  else
+    SID=$(jq -r '.front // empty' "$HOME/.config/opencode/tg-chats.json" 2>/dev/null || true)
+  fi
 fi
 # R2513: session presence probe. Uses the sqlite3 CLI (present on
 # ubuntu-latest) instead of an inline Python heredoc — a heredoc whose
@@ -364,7 +372,10 @@ if printf '%s' "${CI_RESUME_ONCE:-1}" | grep -qiE '^(0|false|no|off)$'; then
   RESUME_ONCE_ENABLED=0
 fi
 resume_front_of() {
-  local st="$1" sid=""
+  local st="$1" sid="" mode=""
+  # R2939: unbound Bot 的 front/pinned 只是历史记录，不进入 RESUME_ONCE_SIDS。
+  mode=$(jq -r '.sessionMode // empty' "$st" 2>/dev/null || true)
+  [ "$mode" = "unbound" ] && return 0
   sid=$(jq -r '.front // empty' "$st" 2>/dev/null || true)
   case "$sid" in ses_*) printf '%s' "$sid"; return 0 ;; esac
   sid=$(jq -r '.pinned // empty' "$st" 2>/dev/null || true)
