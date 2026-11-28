@@ -92,6 +92,25 @@ resolve_alt() {
 [ "$(resolve_alt)" = "https://altcfg.example/list.txt" ]
 ck "OPENCODE_CONFIG_DIR 覆盖时 selector 读桥写入的同一偏好文件" $?
 
+# R2956（D8）：桥会 trim OPENCODE_CONFIG_DIR、空白值回退 HOME；selector 必须
+# 解析出同一路径，否则菜单偏好静默失效（当前 workflow 未设该变量，属边界门禁）。
+resolve_trimmed() {
+  HOME="$TD/home" OPENCODE_CONFIG_DIR="  $TD/altcfg  " EGRESS_RELAY_URL="https://env.example/list.txt" \
+    bash -c '. "$1"; printf "%s" "$EGRESS_RELAY_URL"' _ "$LIB"
+}
+[ "$(resolve_trimmed)" = "https://altcfg.example/list.txt" ]
+ck "OPENCODE_CONFIG_DIR 带首尾空白时仍读桥的同一偏好文件" $?
+printf '{"url":"https://menu.example/list.txt"}\n' > "$PREF"
+resolve_blank() {
+  HOME="$TD/home" OPENCODE_CONFIG_DIR="   " EGRESS_RELAY_URL="https://env.example/list.txt" \
+    bash -c '. "$1"; printf "%s" "$EGRESS_RELAY_URL"' _ "$LIB"
+}
+[ "$(resolve_blank)" = "https://menu.example/list.txt" ]
+ck "OPENCODE_CONFIG_DIR 全空白时回退 HOME 偏好目录" $?
+rm -f "$PREF"
+grep -qF 'HOME="${HOME:-/root}"' "$LIB"
+ck "egress-lib: HOME 缺省与桥同口径（/root）" $?
+
 printf '{"url":"file:///etc/passwd"}\n' > "$PREF"
 [ "$(resolve_url https://env.example/list.txt)" = "https://env.example/list.txt" ]
 ck "非法偏好被忽略，不污染 curl" $?

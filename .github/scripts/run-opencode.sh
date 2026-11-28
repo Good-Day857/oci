@@ -342,6 +342,9 @@ else
   echo "hot egress switch: disabled (source=$(hot_switch_source), EGRESS_HOT_SWITCH_RAW=${HOT_SWITCH_ENV_RAW:-0}, remain=$(remaining_seconds)s, deadline=$RUN_OPENCODE_DEADLINE, recovery=${CI_RECOVERY:-0})"
 fi
 SID=""
+# R2955（D8）：unbound 标记必须在文件缺失时也保持空值；下面的恢复探测与
+# ARGS 决策链都要先看它，不能只靠 SID="" 间接推断。
+UNBOUND=""
 # Option C receives the exact session this run opens, so it never
 # guesses a different front/pinned target from restored state.
 RESUME_SID=""
@@ -375,7 +378,9 @@ if [ -n "$SID" ] && [ -f "$DB" ] && command -v sqlite3 >/dev/null 2>&1; then
 fi
 echo "bound session probe: present=$SID_PRESENT"
 RECOVER_LINE=""
-if { [ "$SID_PRESENT" = "no" ] || [ "$SID_PRESENT" = "no-table" ] || [ -z "$SID" ]; } \
+# R2955：unbound Bot 不得从 DB 的历史消息里挑「最丰富会话」再绑回去。
+if [ "$UNBOUND" != "unbound" ] \
+   && { [ "$SID_PRESENT" = "no" ] || [ "$SID_PRESENT" = "no-table" ] || [ -z "$SID" ]; } \
    && [ -f "$DB" ] && command -v sqlite3 >/dev/null 2>&1; then
   TABLES=$(sqlite3 "$DB" ".tables" 2>/dev/null || echo "")
   for tbl in session_message message_v2 message; do
@@ -389,7 +394,13 @@ RECOVER="${RECOVER_LINE%% *}"
 RECOVER_MSGS="${RECOVER_LINE##* }"
 [ -z "$RECOVER_MSGS" ] && RECOVER_MSGS="0"
 echo "recovery probe: recover=$([ -n "$RECOVER" ] && echo yes || echo no) msgs=$RECOVER_MSGS"
-if [ "${CI_RECOVERY:-0}" = "1" ]; then
+if [ "$UNBOUND" = "unbound" ]; then
+  # R2955（D8）：「不指定会话」是硬语义。必须在 RECOVER/--continue 之前短路，
+  # 否则 R2939 只清了 SID，宿主仍会打开历史会话并 arm Option C resume-once。
+  ARGS=(--standalone)
+  RESUME_SID=""
+  echo "bot sessionMode=unbound: launching bare standalone (no recovered session, no resume-once)"
+elif [ "${CI_RECOVERY:-0}" = "1" ]; then
   # R2755: a clean recovery intentionally starts with NO bound session (the
   # preparation cleared every front and deleted the DB). `--continue` would
   # create/resume a stray session before the bridge consumes the recovery

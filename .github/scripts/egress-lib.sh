@@ -6,6 +6,9 @@
 # because that is what the preflight can address; the observed egress IP is
 # stored alongside for diagnostics.
 set -uo pipefail
+# R2956（D8）：桥的 relaySourceDir() 对 HOME 做 trim 且缺省 /root；这里也先归一，
+# 否则 HOME 未设置会在 set -u 下直接崩在下面的路径展开。
+HOME="${HOME:-/root}"
 
 EGRESS_STATE_DIR="${EGRESS_STATE_DIR:-${RUNNER_TEMP:-/tmp}/egress}"
 EGRESS_BLACKLIST="${EGRESS_BLACKLIST:-$HOME/.config/opencode/egress-blacklist.json}"
@@ -49,7 +52,15 @@ EGRESS_TRACE_URL="${EGRESS_TRACE_URL:-https://opencode.ai/cdn-cgi/trace}"
 EGRESS_RELAY_DEFAULT_URL="${EGRESS_RELAY_DEFAULT_URL:-https://zip.cm.edu.kg/all.txt}"
 # R2949（D8）：与桥的 relaySourceDir() 同口径。两者一旦分叉，TG `/proxy source`
 # 会写 A 路径而 select-proxy 读 B 路径，菜单偏好静默失效；显式环境变量仍优先。
-EGRESS_RELAY_PREF_FILE="${EGRESS_RELAY_PREF_FILE:-${OPENCODE_CONFIG_DIR:-$HOME/.config/opencode}/egress-relay-source.json}"
+# R2956（D8）：桥侧 relaySourceDir() 会 trim OPENCODE_CONFIG_DIR，空白值回退
+# $HOME/.config/opencode。shell 也必须归一，否则菜单写入 A、selector 读 B，
+# `/proxy source` 看似成功但下一轮仍抓旧列表。显式 EGRESS_RELAY_PREF_FILE 仍最高优先。
+_egress_cfg="${OPENCODE_CONFIG_DIR:-}"
+_egress_cfg="${_egress_cfg#"${_egress_cfg%%[![:space:]]*}"}"
+_egress_cfg="${_egress_cfg%"${_egress_cfg##*[![:space:]]}"}"
+[ -n "$_egress_cfg" ] || _egress_cfg="$HOME/.config/opencode"
+EGRESS_RELAY_PREF_FILE="${EGRESS_RELAY_PREF_FILE:-$_egress_cfg/egress-relay-source.json}"
+unset _egress_cfg
 
 egress_relay_default_url() {
   if [ -n "${EGRESS_RELAY_SOURCE:-}" ]; then
