@@ -86,17 +86,31 @@ def tar_create(
 ) -> None:
     ensure_dir(out.parent)
     cmd = _tar_cmd(codec, ["-cf", str(out), "-C", str(root)])
-    # A live $HOME changes while it is tarred (bridge heartbeat files, lock
-    # files).  GNU tar exits 1 for "file changed as we read it"; that is not a
-    # reason to discard an otherwise complete archive.  Suppress only this
-    # warning: read/permission failures still fail the capture.
-    cmd.append("--warning=no-file-changed")
+    # R2959（D6）：live $HOME/records 在打包时仍在被写（心跳、锁、state）。
+    # GNU tar 对 "file changed as we read it" 返回 rc=1；不能靠
+    # --warning=no-file-changed 悄悄吞掉诊断（tar 仍 rc=1，run(check=True) 会抛），
+    # 也不该用 --ignore-failed-read 掩盖真实读失败。保留 stderr，下面只白名单
+    # 这一类诊断，其余 rc 一律 fail closed。
     # GNU tar accepts --exclude anywhere before the file operands.
     for pattern in excludes:
         cmd.append(f"--exclude={pattern}")
     cmd.extend(entries)
     log(f"{label}: packing {len(entries)} entr(y/ies) with {codec.name}")
-    run(cmd, timeout=timeout, label=label)
+    proc = run(cmd, timeout=timeout, label=label, check=False)
+    if proc.returncode == 0:
+        return
+    err = (proc.stderr or b"").decode("utf-8", "replace").strip()
+    lines = [line.strip() for line in err.splitlines() if line.strip()]
+    changed = any("file changed as we read it" in line for line in lines)
+    benign = changed and all(
+        "file changed as we read it" in line
+        or "Exiting with failure status due to previous errors" in line
+        for line in lines
+    )
+    if proc.returncode == 1 and benign:
+        warn(f"{label}: accepted {len(lines)} benign file-changed tar warning(s) (rc=1)")
+        return
+    raise SnapshotError(f"{label} failed rc={proc.returncode}: {err[-1200:]}")
 
 
 def compress_file(src: Path, dst: Path, codec: Codec, *, timeout: float = 600) -> None:

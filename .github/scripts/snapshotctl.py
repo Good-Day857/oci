@@ -424,7 +424,9 @@ def cmd_snapshot(cfg: Config, args) -> int:
         index: dict = {"snapshots": []}
         try:
             index_path = cfg.sessions_dir / "workspace-snapshots/index.json"
-            if not index_path.is_file():
+            if not index_path.is_file() or not (load_index(cfg).get("snapshots") or []):
+                # R2960：workflow 可能留下一个空 index；不能当成「已索引」，
+                # 否则 targets 段会被静默丢弃。
                 index_targets(cfg)
             else:
                 # The workflow normally ran save-workspace earlier.  Re-hash now

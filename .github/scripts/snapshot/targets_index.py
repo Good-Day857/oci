@@ -307,14 +307,20 @@ def index_targets(cfg: Config) -> dict[str, Any]:
 
 
 def refresh_fingerprints(cfg: Config) -> dict[str, Any]:
-    """Recompute fingerprints only, without fetch/stash/mode changes.
+    """Recompute fingerprints before packing; re-index if rebuild metadata drifted.
 
-    Called immediately before packing so a file appended while env-sync and
-    records were being written is included in the fingerprint of the tree the
-    tar actually reads.
+    R2960（D6）：过去只刷 `fp`/`saved_at`。save-workspace 到 pack 之间有 env-sync
+    的窗口，HEAD/branch/remote/nested 可能已变；tar 打的是新工作树，index 却让
+    `_rebuild_slim()` 按旧 commit 重建 .git，恢复后 fp 被静默改回旧 HEAD。
+    检测到任一重建元数据漂移就回退到 index_targets()，与 restore 同源。
     """
     index = load_index(cfg)
-    for entry in index.get("snapshots") or []:
+    snapshots = index.get("snapshots") or []
+    if not snapshots:
+        # workflow 会先创建空 index；空文件不等于「目标已索引」。
+        return index_targets(cfg)
+    drifted: list[str] = []
+    for entry in snapshots:
         if not isinstance(entry, dict):
             continue
         name = entry.get("dir")
@@ -323,10 +329,32 @@ def refresh_fingerprints(cfg: Config) -> dict[str, Any]:
         target = cfg.targets_dir / name
         if target.is_symlink() or not target.is_dir():
             continue
+        commit = git_text(target, "rev-parse", "HEAD", timeout=15)
+        branch = git_text(target, "symbolic-ref", "--short", "HEAD", timeout=15)
+        remote = git_text(target, "remote", "get-url", "origin", timeout=15)
+        nested = _nested_repos(target) if entry.get("mode") == "dirtar-slim" else []
+        drift = (
+            (bool(commit) and str(entry.get("commit") or "") != commit)
+            or (bool(branch) and str(entry.get("branch") or "") != branch)
+            or (bool(remote) and str(entry.get("repo") or "") != remote)
+            or (entry.get("mode") == "dirtar-slim" and nested != (entry.get("nested") or []))
+            or (
+                entry.get("mode") == "dirtar-slim"
+                and bool(commit)
+                and not _commit_on_remote(target, commit)
+            )
+        )
+        if drift:
+            drifted.append(name)
+            continue
         fp = fingerprint(target)
         entry["fp"] = fp
         entry["saved_at"] = _iso()
         log(f"refresh fp {name}: {fp[:12]}")
+    if drifted:
+        # 不把旧 rebuild 元数据写回磁盘；整表重建才能和 tar 里的内容同源。
+        warn(f"target rebuild metadata drifted ({', '.join(drifted)}); re-indexing before pack")
+        return index_targets(cfg)
     save_index(cfg, index)
     return index
 

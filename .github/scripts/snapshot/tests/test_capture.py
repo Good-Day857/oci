@@ -22,12 +22,15 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 SCRIPTS = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(SCRIPTS))
 
 from snapshot.capture import HOME_EXCLUDES  # noqa: E402
+from snapshot import pack as pack_mod  # noqa: E402
 from snapshot.pack import Codec, tar_create, tar_list  # noqa: E402
+from snapshot.util import SnapshotError  # noqa: E402
 from snapshot.targets_index import fingerprint  # noqa: E402
 
 
@@ -178,6 +181,40 @@ class FingerprintCompatibilityTest(unittest.TestCase):
             text=True,
         ).stdout.strip()
         self.assertEqual(fingerprint(repo), old)
+
+
+class TarCreateExitCodeTest(unittest.TestCase):
+    """R2959（D6）：tar rc=1 只接受「文件读取期间被改动」这一白名单诊断。"""
+
+    def _pack_with(self, rc: int, stderr: str) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake = subprocess.CompletedProcess(["tar"], rc, b"", stderr.encode())
+            with patch.object(pack_mod, "run", return_value=fake):
+                tar_create(root, ["."], root / "out.tar", Codec("tar", "", "tar"))
+
+    def test_benign_file_changed_rc1_is_accepted(self) -> None:
+        self._pack_with(
+            1,
+            "tar: ./a: file changed as we read it\n"
+            "tar: Exiting with failure status due to previous errors\n",
+        )
+
+    def test_read_error_rc1_fails_closed(self) -> None:
+        with self.assertRaises(SnapshotError):
+            self._pack_with(1, "tar: ./a: Cannot open: Permission denied\n")
+
+    def test_mixed_diagnostics_rc1_fails_closed(self) -> None:
+        with self.assertRaises(SnapshotError):
+            self._pack_with(
+                1,
+                "tar: ./a: file changed as we read it\n"
+                "tar: ./b: File shrank by 10 bytes\n",
+            )
+
+    def test_rc2_never_whitelisted(self) -> None:
+        with self.assertRaises(SnapshotError):
+            self._pack_with(2, "tar: ./a: file changed as we read it\n")
 
 
 if __name__ == "__main__":
