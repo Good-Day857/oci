@@ -433,6 +433,7 @@ for bid, b in by.items():
 # TG_BOT3_TOKEN and TG_BOT4_TOKEN secrets hold the same value).
 import hashlib
 seen_tok = {}
+seen_bid = {}
 dedup = {}
 for bid, b in keep.items():
     p = b.get("envFile")
@@ -451,6 +452,16 @@ for bid, b in keep.items():
             print(f"::warning::bot registry: drop {bid} (duplicate token of {seen_tok[h]}; set a distinct token secret)")
             continue
         seen_tok[h] = bid
+        # R2947（D4）：token 的数字前缀就是 Telegram bot id。与 add-bots.sh /
+        # 桥的 R2571 单轮询者判据保持一致：换了 secret 但仍是同一个 bot 时，
+        # 两个条目会同时 getUpdates → 双方 409、后启动的静默收不到消息。
+        # 注册表里的顺序即优先级：先出现者保留，后来者告警丢弃。
+        tid = tok.split(":", 1)[0].strip()
+        if tid.isdigit():
+            if tid in seen_bid and seen_bid[tid] != bid:
+                print(f"::warning::bot registry: drop {bid} (Telegram bot id {tid} already polled by {seen_bid[tid]}; rotate the token under that id instead)")
+                continue
+            seen_bid[tid] = bid
     dedup[bid] = b
 keep = dedup
 
