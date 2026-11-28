@@ -6,9 +6,11 @@
 # because that is what the preflight can address; the observed egress IP is
 # stored alongside for diagnostics.
 set -uo pipefail
-# R2956（D8）：桥的 relaySourceDir() 对 HOME 做 trim 且缺省 /root；这里也先归一，
-# 否则 HOME 未设置会在 set -u 下直接崩在下面的路径展开。
-HOME="${HOME:-/root}"
+# R2956/R2974（D8）：桥的 relaySourceDir() 对 HOME 做 trim 且纯空白回退 /root；
+# 这里必须解析到同一个目录，否则（例如 HOME="   "）桥写 A、selector 读 B，
+# 菜单偏好静默失效。未设置时也会在 set -u 下崩在下面的路径展开。
+HOME="$(printf '%s' "${HOME:-}" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')"
+[ -n "$HOME" ] || HOME=/root
 
 EGRESS_STATE_DIR="${EGRESS_STATE_DIR:-${RUNNER_TEMP:-/tmp}/egress}"
 EGRESS_BLACKLIST="${EGRESS_BLACKLIST:-$HOME/.config/opencode/egress-blacklist.json}"
@@ -78,6 +80,10 @@ egress_relay_url_from_pref() {
   command -v jq >/dev/null 2>&1 || return 1
   local url
   url=$(jq -r '.url // ""' "$EGRESS_RELAY_PREF_FILE" 2>/dev/null) || return 1
+  # R2975（D8）：桥 normalizeRelaySourceUrl() 拒绝超过 512 的 URL（MAX_URL），
+  # selector 也必须忽略，否则桥回落 env/default、selector 却按超长 URL 抓取，
+  # 两侧优先级判定分叉。用 C locale 逐字节量，和 ASCII URL 的 JS length 同口径。
+  [ "$(LC_ALL=C printf '%s' "$url" | wc -c)" -le 512 ] || return 1
   printf '%s\n' "$url" | grep -Eq '^https?://[^[:space:]]+$' || return 1
   printf '%s\n' "$url"
 }

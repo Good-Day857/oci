@@ -64,6 +64,40 @@ class RefreshFingerprintsTest(unittest.TestCase):
         self.assertEqual(entry["fp"], fingerprint(self.repo))
         self.assertEqual(load_index(self.cfg)["snapshots"][0]["commit"], commit_b)
 
+    def test_branch_remote_nested_drift_reindexes(self) -> None:
+        """R2972（D6）：HEAD 之外的重建元数据漂移也必须触发整表重建。"""
+        # branch / remote 漂移：index 必须刷新到当前值，不能写回旧值。
+        for field, mutate, probe in (
+            ("branch", lambda r: git(r, "checkout", "-q", "-b", "drift"),
+             lambda r: git_text(r, "symbolic-ref", "--short", "HEAD")),
+            ("repo", lambda r: git(r, "remote", "add", "origin", "https://example.invalid/drift.git"),
+             lambda r: git_text(r, "remote", "get-url", "origin")),
+        ):
+            with self.subTest(field=field):
+                save_index(self.cfg, {"version": 3, "snapshots": []})
+                index_targets(self.cfg)
+                before = dict(load_index(self.cfg)["snapshots"][0])
+                mutate(self.repo)
+                expected = probe(self.repo)
+                self.assertNotEqual(before[field], expected)
+                got = refresh_fingerprints(self.cfg)
+                self.assertEqual(got["snapshots"][0][field], expected)
+                self.assertEqual(load_index(self.cfg)["snapshots"][0][field], expected,
+                                 f"{field} 旧元数据不得写回磁盘")
+
+        # nested 漂移：索引声称 slim 且携带一个不存在的嵌套仓，refresh 必须
+        # 重新发现并把 nested 归正（不得保留哨兵值）。
+        save_index(self.cfg, {"version": 3, "snapshots": []})
+        index_targets(self.cfg)
+        before = dict(load_index(self.cfg)["snapshots"][0])
+        sentinel = [{"path": "ghost", "commit": "0" * 40}]
+        after = dict(before, mode="dirtar-slim", nested=sentinel)
+        save_index(self.cfg, {"version": 3, "snapshots": [after]})
+        got = refresh_fingerprints(self.cfg)
+        self.assertNotEqual(got["snapshots"][0].get("nested"), sentinel)
+        self.assertNotEqual(load_index(self.cfg)["snapshots"][0].get("nested"), sentinel,
+                            "nested 哨兵值不得写回磁盘")
+
     def test_empty_index_is_not_treated_as_indexed(self) -> None:
         save_index(self.cfg, {"version": 3, "snapshots": []})
         idx = refresh_fingerprints(self.cfg)

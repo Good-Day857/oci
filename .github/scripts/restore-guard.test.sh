@@ -44,6 +44,25 @@ run_py "python: R2960 pre-pack 目标索引漂移门禁" snapshot.tests.test_tar
 run_py "python: immutable generation publish/restore" snapshot.tests.test_snapshot
 run_py "python: R2943 save/restore perf contract" snapshot.tests.test_perf_contract
 
+# R2972/R2973（D6）：行为测试模块必须和生产字面量一起被钉住，删测试类或
+# 回退白名单/重索引分支后仍全绿属门禁自保护缺口。
+ck "R2959 tar rc=1 白名单生产分支仍在" \
+  "$(grep -Fq 'changed = any("file changed as we read it" in line for line in lines)' "$HERE/snapshot/pack.py" \
+     && grep -Fq 'if proc.returncode == 1 and benign:' "$HERE/snapshot/pack.py" \
+     && grep -Fq 'raise SnapshotError(f"{label} failed rc={proc.returncode}' "$HERE/snapshot/pack.py" \
+     && echo 1 || echo 0)"
+ck "R2960 pre-pack 漂移回退生产分支仍在" \
+  "$(grep -Fq 'return index_targets(cfg)' "$HERE/snapshot/targets_index.py" \
+     && grep -Fq 'drifted: list[str] = []' "$HERE/snapshot/targets_index.py" \
+     && grep -Fq 're-indexing before pack' "$HERE/snapshot/targets_index.py" \
+     && echo 1 || echo 0)"
+ck "R2973 编排级 rc_t/rc_e/rc_i 汇总与总失败分支仍在" \
+  "$(grep -Fq 'rc_t=0; finish_task targets || rc_t=$?' "$HERE/restore-workspace.sh" \
+     && grep -Fq 'rc_e=0; finish_task env || rc_e=$?' "$HERE/restore-workspace.sh" \
+     && grep -Fq 'rc_i=0; finish_task toolchain || rc_i=$?' "$HERE/restore-workspace.sh" \
+     && grep -Fq 'if [ "$rc_t" != 0 ] || [ "$rc_e" != 0 ] || [ "$rc_i" != 0 ]; then' "$HERE/restore-workspace.sh" \
+     && echo 1 || echo 0)"
+
 # Static safety checks: every network leg must stay bounded.
 ck "restore-workspace streams live task output" \
   "$(grep -Fq 'stream_filter' "$HERE/restore-workspace.sh" && echo 1 || echo 0)"

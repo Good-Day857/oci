@@ -107,9 +107,27 @@ resolve_blank() {
 }
 [ "$(resolve_blank)" = "https://menu.example/list.txt" ]
 ck "OPENCODE_CONFIG_DIR 全空白时回退 HOME 偏好目录" $?
+
+# R2974（D8）：桥 relaySourceDir() 对 HOME 也做 trim、纯空白回退 /root；selector
+# 若解析出不同目录，桥写 A、selector 读 B，菜单偏好静默失效。
+resolve_trimmed_home() {
+  HOME="  $TD/home  " OPENCODE_CONFIG_DIR= EGRESS_RELAY_URL="https://env.example/list.txt" \
+    bash -c '. "$1"; printf "%s" "$EGRESS_RELAY_URL"' _ "$LIB"
+}
+[ "$(resolve_trimmed_home)" = "https://menu.example/list.txt" ]
+ck "HOME 带首尾空白时仍读桥的同一偏好目录" $?
+
+# R2975（D8）：桥 normalizeRelaySourceUrl() 拒绝超过 512 字节的 URL；selector
+# 若不设上限，就会按桥已判为无效的 URL 抓取（两侧优先级分叉）。
+python3 -c 'import json; print(json.dumps({"url": "https://menu.example/" + "a" * 600}))' > "$PREF"
+[ "$(resolve_url https://env.example/list.txt)" = "https://env.example/list.txt" ]
+ck "超长偏好 URL 被忽略（与桥 MAX_URL=512 同口径）" $?
 rm -f "$PREF"
-grep -qF 'HOME="${HOME:-/root}"' "$LIB"
-ck "egress-lib: HOME 缺省与桥同口径（/root）" $?
+grep -qF 'HOME="$(printf '"'"'%s'"'"' "${HOME:-}" | sed -E '"'"'s/^[[:space:]]+//; s/[[:space:]]+$//'"'"')"' "$LIB" \
+  && grep -qF '[ -n "$HOME" ] || HOME=/root' "$LIB"
+ck "egress-lib: HOME trim / 空白回退 /root 与桥同口径" $?
+grep -qF '[ "$(LC_ALL=C printf '"'"'%s'"'"' "$url" | wc -c)" -le 512 ] || return 1' "$LIB"
+ck "egress-lib: 偏好 URL 512 字节上限与桥 MAX_URL 同口径" $?
 
 printf '{"url":"file:///etc/passwd"}\n' > "$PREF"
 [ "$(resolve_url https://env.example/list.txt)" = "https://env.example/list.txt" ]
