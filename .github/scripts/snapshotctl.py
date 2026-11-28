@@ -18,6 +18,7 @@ the workflow files do not need to change while the implementation is replaced.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 import time
@@ -218,13 +219,44 @@ def _env_pack_due(cfg: Config, previous: Manifest | None, sync_ok: bool) -> bool
     return (time.time() - packed) >= interval * 3600
 
 
+def _entry_carry_key(entry: dict) -> str:
+    """R3009（D6）：carry 判据必须包含重建元数据，不能只比工作树 fp。
+
+    `fingerprint()` 只看 HEAD/branch/工作树；commit 变得不可达时
+    `refresh_fingerprints()` 会把 dirtar-slim 重判成 dirtar，fp 却不变。
+    若摘要只含 dir=fp，旧的不含 .git 的 slim 包会被 carry 到新索引，
+    恢复时 commit 不可达只能落本地 fallback，错误历史还被写回下一代。
+    nested 列表按 dir 排序，避免 os.walk 顺序造成假漂移。
+    """
+    nested = entry.get("nested") or []
+    if not isinstance(nested, list):
+        nested = []
+    nested = sorted(
+        (n for n in nested if isinstance(n, dict)),
+        key=lambda n: str(n.get("dir") or ""),
+    )
+    return json.dumps(
+        {
+            "dir": str(entry.get("dir") or ""),
+            "fp": str(entry.get("fp") or ""),
+            "mode": str(entry.get("mode") or "dirtar"),
+            "commit": str(entry.get("commit") or ""),
+            "repo": str(entry.get("repo") or ""),
+            "branch": str(entry.get("branch") or ""),
+            "nested": nested,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+
+
 def _targets_fingerprint(cfg: Config, index: dict) -> tuple[str, list[dict], str]:
     entries = entries_for_capture(cfg, index)
     if not entries:
         return "", [], ""
     if any(not str(entry.get("fp") or "") for entry in entries):
         return "", entries, "mixed"
-    pairs = sorted(f"{entry['dir']}={entry['fp']}" for entry in entries)
+    pairs = sorted(_entry_carry_key(entry) for entry in entries)
     digest = sha256_bytes(("\n".join(pairs) + "\n").encode())
     modes = {str(entry.get("mode") or "dirtar") for entry in entries}
     if modes == {"dirtar-slim"}:

@@ -262,6 +262,35 @@ class SnapshotFlowTest(unittest.TestCase):
         self.assertTrue(any(name.startswith("snapshot.") for name in added), added)
         self.assertFalse(any(".env." in name or ".targets." in name for name in added), added)
 
+    def test_slim_target_losing_remote_reachability_forces_targets_repack(self) -> None:
+        # R3009（D6）：beta 第一代是 dirtar-slim（commit 可从 remote 到达）。
+        # 若 save→pack 窗口内远端分支与本地 remote-tracking 都被删除，索引会把
+        # beta 重判成 dirtar，但工作树 fp 不变；旧 carry 只比 targets_fp，
+        # 于是把不含 .git 的 slim 包配到新的 dirtar 索引，恢复时 commit 不可达
+        # 只能落本地 fallback，错误历史还会被写回索引下一代。
+        self.publish()
+        first = self.manifests()[0]
+        index_path = self.sessions / "workspace-snapshots/index.json"
+        first_index = json.loads(index_path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            next(e["mode"] for e in first_index["snapshots"] if e["dir"] == "beta"),
+            "dirtar-slim",
+        )
+        # 远端分支 + 本地 remote-tracking 都删掉，commit 才真正不可达。
+        _git(self.tmp / "beta-origin.git", "update-ref", "-d", "refs/heads/master")
+        _git(self.targets / "beta", "update-ref", "-d", "refs/remotes/origin/master")
+        self.publish(extra_env={"SNAPSHOT_ENV_FULL_CAPTURE": "never"})
+        manifests = self.manifests()
+        newest = manifests[0]
+        self.assertNotEqual(newest["generation"], first["generation"])
+        self.assertEqual(newest["targets"]["state"], "packed")
+        self.assertEqual(newest["sources"]["targets_mode"], "dirtar")
+        second_index = json.loads(index_path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            next(e["mode"] for e in second_index["snapshots"] if e["dir"] == "beta"),
+            "dirtar",
+        )
+
     def test_same_second_publishes_order_by_generation_not_random_token(self) -> None:
         # R2995（D2）：两代在同一秒发布时 created_at 相同，旧随机 token 会让
         # manifests()[0] 有时指向旧的 packed 包；generation 必须按发布顺序递增。

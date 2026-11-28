@@ -248,6 +248,10 @@ def index_targets(cfg: Config) -> dict[str, Any]:
             and prior_mode == "dirtar-slim"
             and not (target / ".gitmodules").exists()
             and not _has_unmerged(target)
+            # R3009（D6）：沿用旧 slim 捷径也必须重新确认 commit 仍可从
+            # remote 到达。远端分支被删/force-push 后 .git 不在包里，
+            # 恢复时 commit 不可达只能落本地 fallback，错误历史被静默采纳。
+            and _commit_on_remote(target, commit)
         ):
             slim = True
         elif commit and branch and remote and not (target / ".gitmodules").exists() and not _has_unmerged(target):
