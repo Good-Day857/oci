@@ -30,6 +30,30 @@ grep -qF 'if [ "$_job_deadline" -lt "$RUN_OPENCODE_DEADLINE" ]; then' "$SCRIPT"
 ck "R2945: 6h 硬上限按 job 起点 PRE_OPENCODE_T0 锚定并取更早值" $?
 grep -qF '_deadline_now=$(date +%s)' "$SCRIPT"
 ck "R2945: 前置阶段耗时不吞掉脚本起点口径（先取 now 再比较）" $?
+
+# R2950（D9）：三段计时边界必须有静态门禁，避免重构把 PRE/START/POST
+# 边界漂移后仍只靠 R2945 的 deadline 断言兜底。
+grep -qF 'echo "PRE_OPENCODE_T0=$(date +%s)" >> "$GITHUB_ENV"' "$WF"
+ck "R2950: setup 写 job 起点 PRE_OPENCODE_T0" $?
+grep -qF 'echo "OPENCODE_START_T0=$(date +%s)" >> "$GITHUB_ENV"' "$SCRIPT"
+ck "R2950: run-opencode 写引擎起点 OPENCODE_START_T0" $?
+grep -qF 'echo "POST_OPENCODE_T0=$post_t0" >> "$GITHUB_ENV"' "$WF"
+ck "R2950: 收尾段开头写 POST_OPENCODE_T0" $?
+python3 - "$WF" <<'PY'
+import sys
+lines = open(sys.argv[1], encoding="utf-8").read().splitlines()
+def idx(token):
+    for i, line in enumerate(lines):
+        if token in line:
+            return i
+    raise SystemExit(f"missing: {token}")
+post = idx('echo "POST_OPENCODE_T0=$post_t0" >> "$GITHUB_ENV"')
+rec = idx('recover-rollover-claims.sh')
+snap = idx('start_snapshot()')
+if not post < rec < snap:
+    raise SystemExit(f"bad order: post={post} rec={rec} snap={snap}")
+PY
+ck "R2950: POST 写入早于 rollover 恢复与快照决策" $?
 grep -qF 'export RUN_OPENCODE_DEADLINE' "$SCRIPT"
 ck "绝对截止时间跨热切换 exec 延续" $?
 grep -qF 'remaining_seconds()' "$SCRIPT"
