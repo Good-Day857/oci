@@ -171,6 +171,22 @@ if [ ! -s "$REG" ] && [ -f "$ENV_SRC/templates/tg-bots.json" ]; then
 fi
 if [ ! -s "$REG" ]; then printf '{"bots":[{"id":"primary","label":"CI","envFile":"%s/.opencode/tg.env"}]}\n' "$HOME" > "$REG"; fi
 chmod 600 "$REG" 2>/dev/null || true
+# R3030（D2）：primary 的 token/chat 之前由 shell `printf` 原样写盘，控制字符
+# （尤其换行）会伪造第二行 TG_BOT_TOKEN / TG_ALLOWED_CHAT：桥 parseEnvText
+# 最后一行胜出，注册表去重却只看声明的 id，实际轮询凭据/白名单与登记表分叉。
+# 与 Python 侧 R3022 共用同一控制字符集；在任何截断/写入之前 fail closed。
+env_value_guard() {
+  local key="$1" value="$2"
+  # grep 按行处理，输入里的换行只会拆行而不会被 [[:cntrl:]] 命中；用与
+  # Python 侧 ENV_CONTROL_RE 完全相同的 ord(c) 判据逐字符检查整串。
+  if ! printf '%s' "$value" | python3 -c 'import sys; sys.exit(1 if any(ord(c) < 32 or ord(c) == 127 for c in sys.stdin.read()) else 0)'; then
+    echo "::error::bot primary: $key contains control characters; env values must be single-line"
+    exit 1
+  fi
+}
+env_value_guard TG_BOT_TOKEN "${TG_BOT_TOKEN:-}"
+env_value_guard TG_ALLOWED_CHAT "${TG_ALLOWED_CHAT:-}"
+env_value_guard TG_PUSH_CHAT "${TG_PUSH_CHAT:-}"
 if [ -n "${TG_BOT_TOKEN:-}" ]; then
   : > "$HOME/.opencode/tg.env"
   printf 'TG_BOT_TOKEN=%s\n' "$TG_BOT_TOKEN" >> "$HOME/.opencode/tg.env"
@@ -206,6 +222,18 @@ home = os.path.expanduser("~")
 reg_path = f"{home}/.config/opencode/tg-bots.json"
 allowed = os.environ.get("TG_ALLOWED_CHAT", "")
 push = os.environ.get("TG_PUSH_CHAT", "")
+# R3030（D2）：legacy TG_BOT3/4_TOKEN 与注册表 label 此前也经 write_env()
+# 原样写盘，和 TG_BOTS_EXTRA 是同一类 env 注入。净化真源移到所有写盘之前，
+# primary/legacy/extras 共用，避免「先写后校验」或某条路径漏检。
+ENV_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+def env_value_safe(value, field, bid):
+    s = str(value)
+    if ENV_CONTROL_RE.search(s):
+        print(f"::error::bot {bid}: {field} contains control characters; env values must be single-line")
+        raise SystemExit(1)
+    return s
+
 # R2593（D4）：legacy TG_BOT3/4_TOKEN 曾无条件覆盖 env-sync 还原的 env 文件。
 # 运营者用 /addbots 换的新 token 会在下一轮被旧 secret 顶回去（bot3 Unauthorized
 # 就这么复现）。来源优先级改为：
@@ -361,28 +389,21 @@ for n, bid, envp, tok, env_tok in legacy:
         print(f"bot{n} token: kept restored env ({why}); set TG_BOT_SECRET_OVERRIDE=1 to force the secret")
         put({"id": bid, "label": label, "envFile": envp, "noFallback": True})
         continue
-    write_env(envp, tok, allowed, push, label)
+    # R3030：legacy token / allowed / push / 注册表 label 同样逐行写盘，统一净化。
+    write_env(envp,
+              env_value_safe(tok, "token", bid),
+              env_value_safe(allowed, "allowedChat", bid),
+              env_value_safe(push, "pushChat", bid),
+              env_value_safe(label, "label", bid))
     put({"id": bid, "label": label, "envFile": envp, "noFallback": True})
     if env_tok and env_tok != tok:
         print(f"bot{n} secret env written (replaced restored token: {why or 'override'})")
     else:
         print(f"bot{n} secret env written")
 
-# R3022（D4）：env 是逐行 KEY=VALUE；TG_BOTS_EXTRA 直接来自 JSON secret，
-# 旧实现把 label/token/allowedChat/pushChat 原样写盘。控制字符（尤其换行）
-# 会伪造出第二行 TG_BOT_TOKEN / TG_ALLOWED_CHAT：桥 readEnvFile 逐行赋值且
-# 最后一行胜出，注册表去重却只看第一条 token，于是实际轮询凭据/白名单与
-# 登记表分叉（可静默丢 Bot 或越权放行 chat）。与 add-bots 的 R3003 共用
-# 同一判据，写盘前 fail closed。
-ENV_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
-
-def env_value_safe(value, field, bid):
-    s = str(value)
-    if ENV_CONTROL_RE.search(s):
-        print(f"::error::bot {bid}: {field} contains control characters; env values must be single-line")
-        raise SystemExit(1)
-    return s
-
+# R3022/R3030：env 是逐行 KEY=VALUE；TG_BOTS_EXTRA 直接来自 JSON secret，
+# 控制字符会伪造额外 env 行。净化真源已移到 Python 块开头，primary/legacy/
+# extras 共用同一 fail-closed 判据，写盘前统一拒绝。
 raw = os.environ.get("TG_BOTS_EXTRA", "").strip()
 if raw:
     try:
