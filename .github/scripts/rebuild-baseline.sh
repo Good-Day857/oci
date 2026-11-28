@@ -20,7 +20,7 @@ cd "$SESSIONS_DIR" || die "cannot cd to $SESSIONS_DIR"
 git rev-parse --is-inside-work-tree >/dev/null 2>&1 || die "$SESSIONS_DIR is not a git work tree"
 origin_url=$(git remote get-url origin 2>/dev/null || true)
 case "$origin_url" in
-  *RT334-Git/ocs*|*opencode-sessions*) ;;
+  *Hi0721yep/ocs*|*RT334-Git/ocs*|*opencode-sessions*) ;;
   *) die "origin is '$origin_url', not the sessions repo; refusing destructive reset" ;;
 esac
 git checkout --detach HEAD >/dev/null 2>&1 || die "cannot detach HEAD"

@@ -68,7 +68,7 @@ class Config:
         workspace = Path(overrides.get("workspace") or _workspace())
         scripts = Path(overrides.get("scripts_dir") or workspace / ".github" / "scripts")
         state = Path(env.get("SNAPSHOT_STATE_DIR") or "/tmp/opencode/snapshot")
-        repo = env.get("SESSIONS_REPO") or "RT334-Git/ocs"
+        repo = env.get("SESSIONS_REPO") or "Hi0721yep/ocs"
         tag = env.get("SNAPSHOT_TAG") or env.get("ENV_TAG") or "env"
         fallback = env.get("SESSIONS_FALLBACK_TAG") or "env-safe"
         split = parse_size(env.get("SNAPSHOT_SPLIT_SIZE") or env.get("SPLIT_SIZE") or "256m")

@@ -72,7 +72,7 @@ git -C "$BRIDGE_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1 \
 
 sessions_origin=$(git -C "$SESSIONS_DIR" remote get-url origin 2>/dev/null || true)
 case "$sessions_origin" in
-  *RT334-Git/ocs*|*opencode-sessions*) ;;
+  *Hi0721yep/ocs*|*RT334-Git/ocs*|*opencode-sessions*) ;;
   *) die "SESSIONS_DIR origin is '$sessions_origin', not the sessions repo; refusing to publish" ;;
 esac
 
