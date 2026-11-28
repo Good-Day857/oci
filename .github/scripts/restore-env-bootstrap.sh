@@ -252,9 +252,28 @@ def read_json(p, default):
     except Exception:
         return default
 
-data = read_json(reg_path, {"bots": []})
-if isinstance(data, list):
-    data = {"bots": data}
+# R3004（D4）：注册表合并末尾会原子覆盖 reg_path。过去 read_json 把「文件
+# 损坏/无权限/结构非法」一律吞成 {"bots": []}，于是损坏的注册表里那种
+# envFile 不匹配 tg-bot*.env 自动发现规则的 bot 会被静默删除，日志只有
+# 正常的 "bot registry: 1 bot(s)"。文件不存在仍是首次安装的正常路径；
+# 文件存在但读不出来时必须 fail closed，绝不拿空表覆盖。
+def read_registry(path):
+    if not os.path.exists(path):
+        return {"bots": []}
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception as e:
+        print(f"::error::bot registry unreadable: {path} ({e}); refusing to overwrite")
+        raise SystemExit(1)
+    if isinstance(data, list):
+        data = {"bots": data}
+    if not isinstance(data, dict) or not isinstance(data.get("bots", []), list):
+        print(f"::error::bot registry has no bots array: {path}; refusing to overwrite")
+        raise SystemExit(1)
+    return data
+
+data = read_registry(reg_path)
 bots = [b for b in data.get("bots", []) if isinstance(b, dict) and str(b.get("id", "")).strip()]
 by = {str(b["id"]).lower(): b for b in bots}
 
