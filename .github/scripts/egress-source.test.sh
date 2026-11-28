@@ -36,6 +36,16 @@ ck "egress-rotate: 热切换消费同一份 candidates.tsv" $?
 grep -qF 'egress-source.test.sh' "$WF"
 ck "workflow: 本门禁已接入 self-test" $?
 
+# R2949: the state file must record the engine that actually ran, not the
+# requested mode. zengate start failures set PROBE_ENGINE=curl before selection;
+# writing PREFLIGHT_MODE there makes the watcher misattribute curl diagnostics.
+grep -qF 'PROBE_ENGINE=curl' "$SEL"
+ck "select-proxy: zengate 启动失败时实际引擎回落 curl" $?
+grep -qF 'egress_write_state "$SELECTED_KIND" "$SELECTED_UP" "$SELECTED_EGRESS" "$SELECTED_SOURCE" "${DIRECT_IP:-unknown}" "$PROBE_ENGINE"' "$SEL"
+ck "select-proxy: 状态落盘写实际引擎 PROBE_ENGINE（非请求模式）" $?
+grep -qF 'egress_write_state "$kind" "$up" "$egress" "$source" "$DIRECT_IP" "$PROBE_ENGINE"' "$ROT"
+ck "egress-rotate: 热切换沿用同一 PROBE_ENGINE 口径" $?
+
 # 2) Parse the real shipped function with an offline fixture: CRLF, #CC suffix,
 #    surrounding spaces, duplicates, invalid rows. The new URL uses this exact
 #    shape, so a regression here would silently empty the hot-switch pool.
@@ -69,6 +79,19 @@ rm -f "$PREF"
 ck "无偏好时仓库变量生效" $?
 [ "$(resolve_url)" = "https://zip.cm.edu.kg/all.txt" ]
 ck "无偏好/无变量时回落到运营者指定入口" $?
+
+# R2949: bridge writes the preference under OPENCODE_CONFIG_DIR when set; the
+# selector must read that exact path. A mismatch makes `/proxy source` look
+# successful while the next CI run keeps fetching the old list.
+mkdir -p "$TD/altcfg"
+printf '{"url":"https://altcfg.example/list.txt"}\n' > "$TD/altcfg/egress-relay-source.json"
+resolve_alt() {
+  HOME="$TD/home" OPENCODE_CONFIG_DIR="$TD/altcfg" EGRESS_RELAY_URL="https://env.example/list.txt" \
+    bash -c '. "$1"; printf "%s" "$EGRESS_RELAY_URL"' _ "$LIB"
+}
+[ "$(resolve_alt)" = "https://altcfg.example/list.txt" ]
+ck "OPENCODE_CONFIG_DIR 覆盖时 selector 读桥写入的同一偏好文件" $?
+
 printf '{"url":"file:///etc/passwd"}\n' > "$PREF"
 [ "$(resolve_url https://env.example/list.txt)" = "https://env.example/list.txt" ]
 ck "非法偏好被忽略，不污染 curl" $?

@@ -341,7 +341,7 @@ jobs:
         # R2580（D2）：环境/工作区还原失败时绝不启动 OpenCode。否则桥的
         # interval env-sync 可能把残缺环境写入 env-sync 分支；Save 步骤虽受
         # restore 门控，但 interval 写回不受它控制。失败轮由 failure_guard 计数并接力。
-        if: steps.lock.outputs.acquired == 'true' && steps.restore_ws.outcome == 'success'
+        if: steps.lock.outputs.acquired == 'true' && steps.restore_ws.outcome == 'success' && steps.select_egress.outcome == 'success'
         env:
           SESSIONS_DIR: /home/runner/work/sessions
           TARGETS_DIR: /home/runner/work/targets
@@ -853,8 +853,8 @@ jobs:
             # watcher/success 分支都按 round-had-success 清零；failure 分支旧实现
             # 忽略该标记，导致“本轮已有 200、随后进程崩溃”的轮次被算成无成功轮，
             # 3 次即误停循环。有 200 就必须复位 streak；仍接力新 run（崩溃不该拖住循环）。
-            # R2562：Select egress proxy 失败时 run_opencode 为 skipped；把真实
-            # 原因传给结束通知，避免写成含糊的 outcome=skipped。
+            # R2562/R2949：Select egress proxy 失败（或未执行）时 run_opencode 为
+            # skipped；把真实原因传给结束通知，避免写成含糊的 outcome=skipped。
             if [ "$select_outcome" = "failure" ]; then
               echo "select_failed=true" >> "$GITHUB_OUTPUT"
               echo "::warning::egress selection failed; ${select_reason:-no candidate answered 200}"

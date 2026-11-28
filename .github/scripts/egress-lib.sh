@@ -47,7 +47,9 @@ EGRESS_TRACE_URL="${EGRESS_TRACE_URL:-https://opencode.ai/cdn-cgi/trace}"
 # the workflow must leave EGRESS_RELAY_URL empty unless a repo variable is set;
 # otherwise a hardcoded workflow default would shadow the menu forever.
 EGRESS_RELAY_DEFAULT_URL="${EGRESS_RELAY_DEFAULT_URL:-https://zip.cm.edu.kg/all.txt}"
-EGRESS_RELAY_PREF_FILE="${EGRESS_RELAY_PREF_FILE:-$HOME/.config/opencode/egress-relay-source.json}"
+# R2949（D8）：与桥的 relaySourceDir() 同口径。两者一旦分叉，TG `/proxy source`
+# 会写 A 路径而 select-proxy 读 B 路径，菜单偏好静默失效；显式环境变量仍优先。
+EGRESS_RELAY_PREF_FILE="${EGRESS_RELAY_PREF_FILE:-${OPENCODE_CONFIG_DIR:-$HOME/.config/opencode}/egress-relay-source.json}"
 
 egress_relay_default_url() {
   if [ -n "${EGRESS_RELAY_SOURCE:-}" ]; then

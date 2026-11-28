@@ -550,7 +550,10 @@ egress_write_upstream "$SELECTED_UP" || {
   echo "::error::failed to write egress upstream ($EGRESS_UPSTREAM_FILE); refusing to run without a verified egress"
   exit 1
 }
-egress_write_state "$SELECTED_KIND" "$SELECTED_UP" "$SELECTED_EGRESS" "$SELECTED_SOURCE" "${DIRECT_IP:-unknown}" "$PREFLIGHT_MODE" || {
+# R2949（D8）：状态里的 preflight_mode 必须记实际跑过的引擎。zengate 启动失败
+# 时上面已回落 PROBE_ENGINE=curl；若写回请求模式 PREFLIGHT_MODE，watcher 会把
+# curl 诊断结果当成 nonce 验证过的 zengate 归因。egress-rotate.sh 已用同口径。
+egress_write_state "$SELECTED_KIND" "$SELECTED_UP" "$SELECTED_EGRESS" "$SELECTED_SOURCE" "${DIRECT_IP:-unknown}" "$PROBE_ENGINE" || {
   echo "::error::failed to write egress state ($EGRESS_STATE_FILE); refusing to run without a verified egress"
   exit 1
 }
