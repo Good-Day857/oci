@@ -99,6 +99,38 @@ if [ "$harness_rc" -ne 0 ]; then
   echo "  harness output: $(cat "$TD/out.log" 2>/dev/null)"
 fi
 rm -rf "$TD"
+
+# R2968（D2）：函数级行为正确不保证主编排接线。按 restore-workspace.sh:126-144
+# 同样的方式并行启动三任务（成功 / exit 7 / timeout 124），再汇总 rc，断言
+# 任一失败都会让整体非 0 且每条错误注解都带 task/rc/elapsed/last。
+TD=$(mktemp -d)
+(
+  set -u
+  declare -A TASK_PID=() TASK_T0=() TASK_WATCH=() TASK_LOG=()
+  extract_fn() { sed -n "/^$1()/,/^}/p" "$HERE/restore-workspace.sh"; }
+  eval "$(extract_fn stream_filter; extract_fn start_task; extract_fn finish_task)"
+  start_task ok "$TD/ok.log" bash -c 'printf "ok line\n"'
+  start_task bad "$TD/bad.log" bash -c 'printf "bad line\n"; exit 7'
+  start_task slow "$TD/slow.log" timeout --signal=TERM --kill-after=1 1 bash -c 'printf "slow line\n"; sleep 5'
+  rc_o=0; finish_task ok || rc_o=$?
+  rc_b=0; finish_task bad || rc_b=$?
+  rc_s=0; finish_task slow || rc_s=$?
+  [ "$rc_o" -eq 0 ] && [ "$rc_b" -eq 7 ] && [ "$rc_s" -eq 124 ] || exit 1
+  if [ "$rc_b" != 0 ] || [ "$rc_s" != 0 ]; then exit 1; fi
+) > "$TD/orch.out" 2>&1
+harness_rc=$?
+grep -Fq '::error::[bad] failed rc=7' "$TD/orch.out" \
+  && grep -Eq '· last: \[bad\] bad line' "$TD/orch.out" \
+  && grep -Fq '::error::[slow] exceeded its hard timeout' "$TD/orch.out" \
+  && grep -Eq '· last: \[slow\] slow line' "$TD/orch.out"
+annotation_rc=$?
+ck "R2968 编排级: 三任务并行 rc 汇总 + 失败注解含 task/rc/elapsed/last" \
+  "$([ "$harness_rc" -ne 0 ] && [ "$annotation_rc" -eq 0 ] && echo 1 || echo 0)"
+if [ "$harness_rc" -eq 0 ] || [ "$annotation_rc" -ne 0 ]; then
+  echo "  orchestration harness output: $(cat "$TD/orch.out" 2>/dev/null)"
+fi
+rm -rf "$TD"
+
 ck "long-lived scripts still execute from immutable snapshots" \
   "$(grep -Fq 'RUN_OPENCODE_SNAPSHOT' "$HERE/run-opencode.sh" && grep -Fq 'EGRESS_WATCH_SNAPSHOT' "$HERE/egress-watch.sh" && echo 1 || echo 0)"
 

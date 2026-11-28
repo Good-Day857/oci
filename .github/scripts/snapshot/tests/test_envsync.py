@@ -280,5 +280,55 @@ class EnvSyncTest(unittest.TestCase):
         self.assertEqual(cfg.restore_env_deadline, 720.0)
 
 
+class ProbeContractTest(unittest.TestCase):
+    """R2969（D2）：probe 对非典型 gh 错误形状的分类必须固定。
+
+    未知/网络错误仍尝试 branch 且允许 release 回退；明确的 404 / 非对象响应
+    才禁用 branch。日期不可解析同样只降级为 freshness unknown，不能把 branch
+    当成不存在而用旧 release 覆盖新环境。
+    """
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="snap-probe-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        env = {
+            "HOME": str(self.tmp),
+            "SNAPSHOT_STATE_DIR": str(self.tmp / "state"),
+            "SESSIONS_REPO": "fake/repo",
+            "SNAPSHOT_DISABLE_ENV_SYNC": "0",
+        }
+        with mock.patch.dict(os.environ, env, clear=False):
+            self.cfg = Config.from_env()
+        self.assertTrue(self.cfg.env_sync_enabled)
+
+    def test_404_disables_branch(self) -> None:
+        with mock.patch.object(envsync, "gh_json", side_effect=RuntimeError("404 Not Found")):
+            info = probe(self.cfg)
+        self.assertFalse(info.available)
+        self.assertIn("branch missing", info.reason)
+
+    def test_network_unknown_keeps_branch_available(self) -> None:
+        with mock.patch.object(envsync, "gh_json", side_effect=RuntimeError("network timeout")):
+            info = probe(self.cfg)
+        self.assertTrue(info.available)
+        self.assertEqual(info.epoch, 0)
+        self.assertIn("probe unknown", info.reason)
+
+    def test_unparsable_date_keeps_branch_available(self) -> None:
+        with mock.patch.object(
+            envsync, "gh_json", return_value={"sha": "a" * 40, "date": "not-a-date"}
+        ):
+            info = probe(self.cfg)
+        self.assertTrue(info.available)
+        self.assertEqual(info.commit, "a" * 40)
+        self.assertIn("freshness unknown", info.reason)
+
+    def test_empty_object_disables_branch(self) -> None:
+        with mock.patch.object(envsync, "gh_json", return_value={"date": "2026-01-01T00:00:00Z"}):
+            info = probe(self.cfg)
+        self.assertFalse(info.available)
+        self.assertIn("branch missing", info.reason)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

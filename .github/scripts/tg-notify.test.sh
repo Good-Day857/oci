@@ -29,6 +29,10 @@ tok=${tok%%/*}
 method=sendMessage
 case "$url" in */editMessageText) method=editMessageText ;; esac
 printf '%s\n' "$tok" >> "$FAKE_LOG"
+if [ "$method" = "editMessageText" ] && [ -n "${FAKE_EDIT_BODY:-}" ]; then
+  printf '%s\n%s\n' "$FAKE_EDIT_BODY" 400
+  exit 0
+fi
 case " ${FAKE_FAIL_TOKENS:-} " in
   *" $tok "*)
     if [ -n "${FAKE_FAIL_BODY:-}" ]; then
@@ -203,6 +207,27 @@ run quota
 ck "R2946: 带空格/转义引号的 Telegram desc 原文进 warning" \
   "$(printf '%s' "$out" | grep -q 'can "parse" entities' && echo yes)"
 ck "R2946: desc 保真不影响按 Bot 回退" "$(printf '%s' "$out" | grep -q 'via=primary' && echo yes)"
+# R2963（D3 门禁缺口）：edit_via 必须与 send_via 共用 desc 抽取，带空格/转义
+# 引号的 `message is not modified` / `message to edit not found` 不得误判/误重试。
+export FAKE_EDIT_BODY='{ "ok": false, "description": "Bad Request: message is not modified" }'
+out=$(printf 'x\n' | TG_NOTIFY_MODE=edit TG_NOTIFY_EDIT_BOT=bot6 \
+  TG_NOTIFY_EDIT_MSG=4242 bash "$SCRIPT" round-end 2>&1)
+rc=$?
+ck "R2963: edit 带空格的 not-modified 判为 unchanged(0)" \
+  "$([ "$rc" = 0 ] && printf '%s' "$out" | grep -q 'unchanged' && echo yes)"
+export FAKE_EDIT_BODY='{"ok": false, "description": "Bad Request: message to edit not found \\"id\\""}'
+out=$(printf 'x\n' | TG_NOTIFY_MODE=edit TG_NOTIFY_EDIT_BOT=bot6 \
+  TG_NOTIFY_EDIT_MSG=4242 bash "$SCRIPT" round-end 2>&1)
+rc=$?
+ck "R2963: edit 带转义引号的 not-found 返回 2" "$([ "$rc" = 2 ] && echo yes)"
+unset FAKE_EDIT_BODY
+
+# R2964（D3 门禁缺口）：warning 的 desc 必须像 err 一样脱敏，不得把 token 写进日志。
+export FAKE_FAIL_TOKENS="666:bot6-token"
+export FAKE_FAIL_BODY='{"ok":false,"description":"Bad Request: token 123456789:abcdefghijklmnopqrstuvwxyzABCDEF rejected"}'
+run quota
+ck "R2964: desc 内 token 形态串被脱敏" \
+  "$(printf '%s' "$out" | grep -q '<telegram-token>' && ! printf '%s' "$out" | grep -q '123456789:abcdefgh' && echo yes)"
 unset FAKE_FAIL_BODY
 export FAKE_FAIL_TOKENS=""
 

@@ -128,6 +128,25 @@ load_candidate() {
   [ -n "$TOKEN" ] && [ -n "$CHAT" ]
 }
 
+# R2963/R2964（D3）：send_via 与 edit_via 共用同一套 desc/retry_after 抽取与
+# 脱敏。过去 edit_via 仍用紧凑 JSON 判据，带空格或转义引号的错误体会被吞掉，
+# `message is not modified` / `message to edit not found` 判不出来而误重试；
+# warning 直接打印 desc 也会把回显的 token 写进公开 Actions 日志。
+notify_desc() {
+  printf '%s' "$1" \
+    | sed -nE 's/.*"description"[[:space:]]*:[[:space:]]*"(([^"\\]|\\.)*)".*/\1/p' \
+    | head -1 \
+    | sed -e 's/\\"/"/g' -e 's/\\\\/\\/g' -e 's/\\n/ /g' -e 's/\\t/ /g'
+}
+notify_retry_after() {
+  printf '%s' "$1" | sed -nE 's/.*"retry_after"[[:space:]]*:[[:space:]]*([0-9]+).*/\1/p' | head -1
+}
+redact_notify_text() {
+  local s="$1" tok="$2"
+  s="${s//${tok}/***}"
+  printf '%s' "$s" | sed -E 's/[0-9]{8,10}:[A-Za-z0-9_-]{30,}/<telegram-token>/g'
+}
+
 # Send with retries through one token. Returns 0 only on Telegram ok=true.
 send_via() {
   local token="$1" chat="$2" max="$3" label="$4"
@@ -144,8 +163,7 @@ send_via() {
     body=$(printf '%s\n' "$resp" | sed '$d')
     err=$(tr '\n' ' ' < "$errf" 2>/dev/null | cut -c1-200)
     # Redact both the exact token and any bot-token-shaped fragment.
-    err="${err//${token}/***}"
-    err=$(printf '%s' "$err" | sed -E 's/[0-9]{8,10}:[A-Za-z0-9_-]{30,}/<telegram-token>/g')
+    err=$(redact_notify_text "$err" "$token")
     rm -f "$errf"
 
     if [ "$curl_rc" -eq 0 ] && [ "$code" = "200" ] \
@@ -161,15 +179,12 @@ send_via() {
     # `"description": "..."`（冒号后有空格）以及描述里的 `\"`；旧判据只认
     # 紧凑无转义形态，会把失败退化成 curl=0/http=400，运营者无法判断是
     # HTML 非法还是键盘非法。纯 sed 实现，缺 jq 的回退路径同样生效。
-    desc=$(printf '%s' "$body" \
-      | sed -nE 's/.*"description"[[:space:]]*:[[:space:]]*"(([^"\\]|\\.)*)".*/\1/p' \
-      | head -1 \
-      | sed -e 's/\\"/"/g' -e 's/\\\\/\\/g' -e 's/\\n/ /g' -e 's/\\t/ /g')
+    desc=$(redact_notify_text "$(notify_desc "$body")" "$token")
     echo "::warning::telegram ${tag} via ${label} attempt ${attempt}/${max} failed (curl=${curl_rc}, http=${code:-?}): ${desc:-${err:-no response}}"
 
     # Telegram returns parameters.retry_after on 429. Cap the wait so the job
     # cannot stall for minutes; otherwise back off 2s, 4s.
-    ra=$(printf '%s' "$body" | sed -nE 's/.*"retry_after"[[:space:]]*:[[:space:]]*([0-9]+).*/\1/p' | head -1)
+    ra=$(notify_retry_after "$body")
     if [ "${TG_NOTIFY_NO_SLEEP:-0}" = "1" ]; then
       :
     elif [ -n "$ra" ] && [ "$ra" -gt 0 ] 2>/dev/null; then
@@ -202,8 +217,7 @@ edit_via() {
     code=$(printf '%s\n' "$resp" | tail -1)
     body=$(printf '%s\n' "$resp" | sed '$d')
     err=$(tr '\n' ' ' < "$errf" 2>/dev/null | cut -c1-200)
-    err="${err//${token}/***}"
-    err=$(printf '%s' "$err" | sed -E 's/[0-9]{8,10}:[A-Za-z0-9_-]{30,}/<telegram-token>/g')
+    err=$(redact_notify_text "$err" "$token")
     rm -f "$errf"
 
     if [ "$curl_rc" -eq 0 ] && [ "$code" = "200" ] \
@@ -212,7 +226,7 @@ edit_via() {
       return 0
     fi
 
-    desc=$(printf '%s' "$body" | sed -nE 's/.*"description":"([^"]*)".*/\1/p' | head -1)
+    desc=$(redact_notify_text "$(notify_desc "$body")" "$token")
     case "$desc" in
       *"message is not modified"*)
         echo "telegram ${tag} unchanged (msg=${msg}, via=${label})"
@@ -225,7 +239,7 @@ edit_via() {
     esac
     echo "::warning::telegram ${tag} edit via ${label} attempt ${attempt}/${max} failed (curl=${curl_rc}, http=${code:-?}): ${desc:-${err:-no response}}"
 
-    ra=$(printf '%s' "$body" | sed -nE 's/.*"retry_after":([0-9]+).*/\1/p' | head -1)
+    ra=$(notify_retry_after "$body")
     if [ "${TG_NOTIFY_NO_SLEEP:-0}" = "1" ]; then
       :
     elif [ -n "$ra" ] && [ "$ra" -gt 0 ] 2>/dev/null; then
