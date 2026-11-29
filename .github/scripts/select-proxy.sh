@@ -118,7 +118,14 @@ log "direct egress=${DIRECT_IP:-unknown} colo=${DIRECT_COLO:-?}"
 # ---- candidate list -------------------------------------------------------
 # 1) direct (first candidate; R2620: a fresh runner IP is NOT reliably a fresh
 #    free-quota bucket, so selection never assumes that)
-printf 'direct\t-\tdirect\n' >> "$EGRESS_CANDIDATES_FILE"
+# R3073: unless the durable whole-direct edge-block marker is active. A
+# Cloudflare 1034 can cover the runner's entire ASN, so trying a fresh direct IP
+# only burns a round; fall through to relays until the marker expires.
+if egress_direct_edge_blocked; then
+  log "direct skipped: edge-block marker active ($(jq -r '.reason // "?"' "$EGRESS_DIRECT_BLOCK" 2>/dev/null) until=$(jq -r '.until // 0' "$EGRESS_DIRECT_BLOCK" 2>/dev/null))"
+else
+  printf 'direct\t-\tdirect\n' >> "$EGRESS_CANDIDATES_FILE"
+fi
 
 # 2) proxyip relay entries (non-CF ASN + CF edge ports; --connect-to relays TCP)
 # R2896: the operator-specified candidate entry URL replaces the proxyip path.

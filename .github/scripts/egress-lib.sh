@@ -14,6 +14,13 @@ HOME="$(printf '%s' "${HOME:-}" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')
 
 EGRESS_STATE_DIR="${EGRESS_STATE_DIR:-${RUNNER_TEMP:-/tmp}/egress}"
 EGRESS_BLACKLIST="${EGRESS_BLACKLIST:-$HOME/.config/opencode/egress-blacklist.json}"
+# R3073: Cloudflare `Edge IP Restricted` (error 1034) can block the whole
+# datacenter range, not one IP. Per-IP blacklisting alone then makes every run
+# pay a full selection+startup before dying on the next fresh runner IP
+# (2026-11-29 05:06-05:09: three consecutive direct IPs 403'd). This durable
+# marker makes the selector skip direct entirely for a bounded window so the
+# loop can fall through to relays instead of burning rounds on the blocked ASN.
+EGRESS_DIRECT_BLOCK="${EGRESS_DIRECT_BLOCK:-$HOME/.config/opencode/egress-direct-block.json}"
 # R2562 (operator): enable the persistent blacklist by default. Failed
 # candidates are skipped for 6h so a new run does not immediately re-probe the
 # same exhausted egress. Set EGRESS_BLACKLIST_ENABLED=0 only for diagnostics.
@@ -154,6 +161,33 @@ egress_append_relay_candidates() {
 
 egress_now() { date +%s; }
 egress_iso() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+
+# R3073: whole-direct edge-block marker (see EGRESS_DIRECT_BLOCK above).
+# egress_direct_edge_blocked -> 0 while the marker is active, 1 otherwise.
+egress_direct_edge_blocked() {
+  local now
+  [ -s "$EGRESS_DIRECT_BLOCK" ] || return 1
+  now=$(egress_now)
+  jq -e --argjson now "$now" '(.until // 0) > $now' \
+    "$EGRESS_DIRECT_BLOCK" >/dev/null 2>&1
+}
+
+# egress_mark_direct_edge_block <ttl-seconds> [reason]
+egress_mark_direct_edge_block() {
+  local ttl="${1:-21600}" reason="${2:-provider-auth-403-edge-ip}" until at tmp
+  until=$(( $(egress_now) + ttl ))
+  at=$(egress_iso)
+  mkdir -p "$(dirname "$EGRESS_DIRECT_BLOCK")" 2>/dev/null || true
+  tmp=$(mktemp "${EGRESS_DIRECT_BLOCK}.XXXXXX") || return 1
+  if printf '{"version":1,"until":%s,"at":"%s","reason":"%s"}\n' \
+       "$until" "$at" "$reason" > "$tmp"; then
+    mv "$tmp" "$EGRESS_DIRECT_BLOCK"
+    chmod 600 "$EGRESS_DIRECT_BLOCK" 2>/dev/null || true
+  else
+    rm -f "$tmp"
+    return 1
+  fi
+}
 
 # Latest model the agent actually used. The free tier is metered per model as
 # well as per account: probing `big-pickle` while the session runs

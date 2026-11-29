@@ -402,6 +402,18 @@ handle_provider_auth_block() {
   provider_auth_stopped=1
   log "provider auth/edge block detected (upstream=$CUR_UP, selected_egress=${selected_egress:-?}): ${line:0:240}"
   blacklist_selected "provider-auth-403-edge-ip" 21600 || true
+  # R3073: a direct 403 is evidence the whole runner ASN is blocked. Persist a
+  # bounded marker so the next selector skips direct immediately instead of
+  # spending a full round on another fresh (equally blocked) runner IP.
+  case "$CUR_UP" in
+    direct)
+      if egress_mark_direct_edge_block 21600 "provider-auth-403-edge-ip"; then
+        log "marked direct egress blocked for 21600s (provider auth 403)"
+      else
+        log "warning: failed to persist direct edge-block marker"
+      fi
+      ;;
+  esac
   stop_run "provider auth 403 / Cloudflare Edge IP Restricted on the selected egress (upstream=$CUR_UP); ending this round so the next run selects a fresh egress"
 }
 
