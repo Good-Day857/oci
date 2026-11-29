@@ -152,6 +152,14 @@ for cp in 0001 0008 000e 001f 007f; do
   [ "$(resolve_url https://env.example/list.txt)" = "https://env.example/list.txt" ]
   ck "R2998: 偏好 URL 含 U+$cp 被忽略（与桥同口径）" $?
 done
+# R3041（D8）：TS 侧旧判据放行 Unicode 分隔符（NBSP/U+2000/U+3000 等），
+# 菜单回「已改来源」但 jq 的 \s 与 selector 拒收，出口偏好静默失效。
+# 桥侧判据由 egress-relay-source.test.ts 锁定；此处锁选择器继续整串拒绝。
+for cp in 0085 00a0 1680 2000 200a 2028 2029 202f 205f 3000; do
+  python3 -c 'import json,sys; print(json.dumps({"url": "https://menu.example/a" + chr(int(sys.argv[1],16)) + "b"}))' "$cp" > "$PREF"
+  [ "$(resolve_url https://env.example/list.txt)" = "https://env.example/list.txt" ]
+  ck "R3041: 偏好 URL 含 U+$cp Unicode 空白被忽略（与桥同口径）" $?
+done
 python3 -c 'import json; print(json.dumps({"url": "  https://menu.example/list.txt  "}))' > "$PREF"
 [ "$(resolve_url https://env.example/list.txt)" = "https://menu.example/list.txt" ]
 ck "R2998: 偏好 URL 首尾空白按桥语义 trim 后生效" $?
