@@ -85,6 +85,9 @@ egress_normalize_relay_url() {
   # 命令替换吞掉 NUL 后把非法 URL 变成合法 URL。
   url=$(printf '%s' "$url" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')
   [ -n "$url" ] || return 1
+  # R3055（D8）：U+FEFF 不在 [[:space:]]/[[:cntrl:]] 内，桥按原始串整串拒收；
+  # env URL 也必须同源拒收，避免「菜单/环境显示已设、selector 仍抓旧列表」。
+  case "$url" in *$'\uFEFF'*) return 1 ;; esac
   # R2975（D8）：桥拒绝超过 512 的 URL；用 C locale 逐字节量，和 ASCII URL
   # 的 JS length 同口径。
   [ "$(LC_ALL=C printf '%s' "$url" | wc -c)" -le 512 ] || return 1
@@ -109,7 +112,7 @@ egress_relay_url_from_pref() {
     | ($u | gsub("^[\\s]+|[\\s]+$"; "")) as $t
     | if ($t | type) == "string"
          and ($t | utf8bytelength) <= 512
-         and (($t | test("[\u0000-\u0020\u007f]") | not))
+         and (($t | test("[\u0000-\u0020\u007f\uFEFF]") | not))
          and ($t | test("^https?://[^\\s]+$"))
       then $t else empty end
   ' "$EGRESS_RELAY_PREF_FILE" 2>/dev/null) || return 1
