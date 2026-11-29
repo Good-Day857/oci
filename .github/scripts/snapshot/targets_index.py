@@ -141,6 +141,42 @@ def _has_unmerged(repo_dir: Path) -> bool:
     return bool((proc.stdout or b"").strip())
 
 
+def _has_staged_changes(repo_dir: Path) -> bool:
+    """True when the index holds a blob that is not in HEAD.
+
+    ``dirtar-slim`` drops ``.git``.  A staged version that is no longer in the
+    worktree would therefore disappear on restore.  Full mode keeps ``.git``
+    (and the stash object created below), so the index survives the round trip.
+    """
+    return git(repo_dir, "diff", "--cached", "--quiet", timeout=30).returncode != 0
+
+
+def _has_linked_worktree(repo_dir: Path) -> bool:
+    """True when a linked worktree or submodule checkout lives below root.
+
+    A linked worktree's ``.git`` is a file pointing at the parent repository's
+    ``.git/worktrees/<name>``.  ``dirtar-slim`` drops that metadata and leaves
+    the worktree unusable after restore.  Nested submodule checkouts have the
+    same ``.git`` file shape; the root ``.gitmodules`` check already forces
+    those to full mode, while a nested repo's own ``.gitmodules`` may not.
+    """
+    for dirpath, dirnames, filenames in os.walk(repo_dir):
+        rel = Path(dirpath).relative_to(repo_dir)
+        dirnames[:] = [d for d in dirnames if d != ".git"]
+        if rel.parts and ".git" in filenames:
+            return True
+    return False
+
+
+def _slim_loses_git_state(repo_dir: Path, nested: list[dict[str, str]]) -> bool:
+    """True when the slim archive would drop state the worktree still needs."""
+    if _has_linked_worktree(repo_dir):
+        return True
+    if _has_staged_changes(repo_dir):
+        return True
+    return any(_has_staged_changes(repo_dir / str(n["dir"])) for n in nested)
+
+
 def _commit_on_remote(repo_dir: Path, commit: str) -> bool:
     if not commit:
         return False
@@ -240,21 +276,32 @@ def index_targets(cfg: Config) -> dict[str, Any]:
         prior_mode = str(prior.get("mode") or "")
         prior_commit = str(prior.get("commit") or "")
 
-        slim = False
-        if (
+        # R3120（D6）：slim 包不带 .git。暂存 blob（index 与工作树分叉）和
+        # 链接工作树的 worktrees 元数据都只存在于 .git 里；这类目标必须回退
+        # 全量模式，否则恢复后 staged 版本消失、linked worktree 的 .git 悬空。
+        slim_base = bool(
             commit
             and branch
-            and commit == prior_commit
-            and prior_mode == "dirtar-slim"
             and not (target / ".gitmodules").exists()
             and not _has_unmerged(target)
+        )
+        nested_candidate: list[dict[str, str]] = []
+        if slim_base:
+            nested_candidate = _nested_repos(target)
+            slim_base = not _slim_loses_git_state(target, nested_candidate)
+
+        slim = False
+        if (
+            slim_base
+            and commit == prior_commit
+            and prior_mode == "dirtar-slim"
             # R3009（D6）：沿用旧 slim 捷径也必须重新确认 commit 仍可从
             # remote 到达。远端分支被删/force-push 后 .git 不在包里，
             # 恢复时 commit 不可达只能落本地 fallback，错误历史被静默采纳。
             and _commit_on_remote(target, commit)
         ):
             slim = True
-        elif commit and branch and remote and not (target / ".gitmodules").exists() and not _has_unmerged(target):
+        elif slim_base and remote:
             # Fetch once so a commit already on the remote can use the slim
             # (worktree-only) representation.  Failure just means full mode.
             git(
@@ -275,7 +322,7 @@ def index_targets(cfg: Config) -> dict[str, Any]:
             stash = git_text(target, "stash", "create", f"snapshot-{int(time.time())}", timeout=60)
             if stash:
                 git(target, "stash", "store", "-m", "snapshot", stash, timeout=30)
-        nested = _nested_repos(target) if mode == "dirtar-slim" else []
+        nested = nested_candidate if mode == "dirtar-slim" else []
         fp = fingerprint(target)
         by_dir[name] = {
             "repo": remote,

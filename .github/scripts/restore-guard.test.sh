@@ -62,6 +62,16 @@ ck "R3093 丢失 .git 的现有目标必须从索引移除/恢复不复活旧历
      && grep -Fq 'def test_slim_target_losing_git_is_dropped_before_pack' "$HERE/snapshot/tests/test_targets_index.py" \
      && grep -Fq 'def test_entries_for_capture_skips_non_git_target' "$HERE/snapshot/tests/test_targets_index.py" \
      && echo 1 || echo 0)"
+# R3120（D6）：slim 包不带 .git；暂存 blob 与 linked worktree 的 worktrees
+# 元数据只在 .git 里。生产回退判据与两条端到端恢复夹具必须一起钉住。
+ck "R3120 slim 丢失暂存/linked worktree 状态必须回退全量" \
+  "$(grep -Fq 'def _has_staged_changes(repo_dir: Path) -> bool:' "$HERE/snapshot/targets_index.py" \
+     && grep -Fq 'def _has_linked_worktree(repo_dir: Path) -> bool:' "$HERE/snapshot/targets_index.py" \
+     && grep -Fq 'def _slim_loses_git_state(repo_dir: Path, nested: list[dict[str, str]]) -> bool:' "$HERE/snapshot/targets_index.py" \
+     && grep -Fq 'slim_base = not _slim_loses_git_state(target, nested_candidate)' "$HERE/snapshot/targets_index.py" \
+     && grep -Fq 'def test_staged_index_forces_full_mode_and_survives_restore' "$HERE/snapshot/tests/test_targets_index.py" \
+     && grep -Fq 'def test_linked_worktree_forces_full_mode_and_survives_restore' "$HERE/snapshot/tests/test_targets_index.py" \
+     && echo 1 || echo 0)"
 # R3009（D6）：旧 slim 包 carry 判据此前只比工作树 fp，commit 变不可达时
 # 恢复落本地 fallback。行为测试 + 两处生产本体必须一起钉住。
 ck "R3009 slim 包可达性行为/生产本体仍在（门禁自保护）" \

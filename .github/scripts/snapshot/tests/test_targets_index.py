@@ -13,7 +13,10 @@ from pathlib import Path
 SCRIPTS = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(SCRIPTS))
 
+from snapshot.capture import Build, capture_targets  # noqa: E402
 from snapshot.config import Config  # noqa: E402
+from snapshot.pack import extract_tar  # noqa: E402
+from snapshot import restore  # noqa: E402
 from snapshot.targets_index import (  # noqa: E402
     entries_for_capture,
     fingerprint,
@@ -25,10 +28,16 @@ from snapshot.targets_index import (  # noqa: E402
 )
 
 
-def git(repo: Path, *args: str) -> None:
+def git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     env.update({"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"})
-    subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, env=env)
+    return subprocess.run(
+        ["git", "-C", str(repo), *args],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
 
 
 class RefreshFingerprintsTest(unittest.TestCase):
@@ -153,6 +162,129 @@ class RefreshFingerprintsTest(unittest.TestCase):
         idx = refresh_fingerprints(self.cfg)
         self.assertTrue(idx["snapshots"], "空 index 必须触发重新发现目标，不能静默丢 targets 段")
         self.assertEqual(idx["snapshots"][0]["dir"], "demo")
+
+
+class SlimModeGitStateTest(unittest.TestCase):
+    """R3120（D6）：slim 模式丢 .git 时，暂存/链接工作树必须回退全量。"""
+
+    def setUp(self) -> None:
+        self.td = tempfile.TemporaryDirectory()
+        self.addCleanup(self.td.cleanup)
+        root = Path(self.td.name)
+        self.root = root
+        sessions, targets = root / "sessions", root / "targets"
+        sessions.mkdir()
+        targets.mkdir()
+        self.cfg = Config.from_env(
+            home=root / "home",
+            sessions_dir=sessions,
+            targets_dir=targets,
+            workspace=root / "ws",
+        )
+        self.targets = targets
+        self.origin = root / "origin.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(self.origin)], check=True)
+        subprocess.run(
+            ["git", "-C", str(self.origin), "symbolic-ref", "HEAD", "refs/heads/main"],
+            check=True,
+        )
+        self.repo = targets / "demo"
+        self.repo.mkdir()
+        git(self.repo, "init", "-q")
+        git(self.repo, "checkout", "-q", "-b", "main")
+        (self.repo / "f.txt").write_text("one\n", encoding="utf-8")
+        git(self.repo, "add", "f.txt")
+        git(self.repo, "commit", "-q", "-m", "one")
+        git(self.repo, "remote", "add", "origin", str(self.origin))
+        git(self.repo, "push", "-q", "-u", "origin", "main")
+
+    def _capture_and_restore(self, index: dict) -> None:
+        build = Build.create(self.cfg, "r3120")
+        self.addCleanup(build.cleanup)
+        section = capture_targets(self.cfg, index, build)
+        self.assertIsNotNone(section)
+        assert section is not None
+        archive = build.assets / section.parts[0].name
+        backup = self.root / "backup"
+        backup.mkdir(exist_ok=True)
+        shutil.move(str(self.targets / "demo"), str(backup / "demo"))
+        stage = self.root / "stage"
+        stage.mkdir(exist_ok=True)
+        extract_tar([archive], stage, section.format, label="R3120 extract")
+        restore._apply_targets(self.cfg, stage, index)
+
+    def test_staged_index_forces_full_mode_and_survives_restore(self) -> None:
+        (self.repo / "f.txt").write_text("staged\n", encoding="utf-8")
+        git(self.repo, "add", "f.txt")
+        (self.repo / "f.txt").write_text("worktree\n", encoding="utf-8")
+        self.assertEqual(git(self.repo, "show", ":f.txt").stdout.strip(), "staged")
+
+        entry = index_targets(self.cfg)["snapshots"][0]
+        self.assertEqual(
+            entry["mode"],
+            "dirtar",
+            "暂存 blob 只存在 .git/index，必须走全量模式",
+        )
+
+        self._capture_and_restore(index_targets(self.cfg))
+        restored = self.targets / "demo"
+        self.assertEqual(
+            (restored / "f.txt").read_text(encoding="utf-8").strip(),
+            "worktree",
+        )
+        self.assertEqual(
+            git(restored, "show", ":f.txt").stdout.strip(),
+            "staged",
+            "恢复后 index 里的暂存版本不得被 HEAD 覆盖",
+        )
+
+    def test_linked_worktree_forces_full_mode_and_survives_restore(self) -> None:
+        nested_origin = self.root / "nested.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(nested_origin)], check=True)
+        subprocess.run(
+            ["git", "-C", str(nested_origin), "symbolic-ref", "HEAD", "refs/heads/main"],
+            check=True,
+        )
+        nested = self.repo / "nested"
+        nested.mkdir()
+        git(nested, "init", "-q")
+        git(nested, "checkout", "-q", "-b", "main")
+        (nested / "base.txt").write_text("base\n", encoding="utf-8")
+        git(nested, "add", "base.txt")
+        git(nested, "commit", "-q", "-m", "base")
+        git(nested, "remote", "add", "origin", str(nested_origin))
+        git(nested, "push", "-q", "-u", "origin", "main")
+
+        worktree = self.repo / "nested-wt"
+        git(nested, "worktree", "add", "-q", "-b", "wt", str(worktree))
+        (worktree / "wt.txt").write_text("worktree\n", encoding="utf-8")
+        git(worktree, "add", "wt.txt")
+        git(worktree, "commit", "-q", "-m", "wt")
+        git(worktree, "push", "-q", "-u", "origin", "wt")
+        wt_commit = git(worktree, "rev-parse", "HEAD").stdout.strip()
+
+        entry = index_targets(self.cfg)["snapshots"][0]
+        self.assertEqual(
+            entry["mode"],
+            "dirtar",
+            "链接工作树的 .git 元数据必须随全量包保留",
+        )
+        self.assertEqual(entry["nested"], [])
+
+        self._capture_and_restore(index_targets(self.cfg))
+        restored = self.targets / "demo" / "nested-wt"
+        status = subprocess.run(
+            ["git", "-C", str(restored), "status", "--short"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(status.returncode, 0, status.stderr)
+        self.assertEqual(git(restored, "symbolic-ref", "--short", "HEAD").stdout.strip(), "wt")
+        self.assertEqual(git(restored, "rev-parse", "HEAD").stdout.strip(), wt_commit)
+        self.assertEqual(
+            (restored / "wt.txt").read_text(encoding="utf-8").strip(),
+            "worktree",
+        )
 
 
 if __name__ == "__main__":
