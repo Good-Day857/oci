@@ -97,9 +97,10 @@ esac
 # 绝不能反复探测已经 quota 的 IP：用 run-scoped 列表记住它们，每次 rotate 都
 # 往后面的新鲜候选推进。新 run 的 RUNNER_TEMP/egress 是新目录，列表自动清空。
 # transport 失败仍走原有黑名单/全量候选预算。
-MAX_TRIES=${EGRESS_SELECT_MAX:-12}
-[ "$REASON" = "quota" ] && MAX_TRIES=${EGRESS_QUOTA_PROBE_MAX:-4}
-[ "$REASON" = "manual" ] && MAX_TRIES=${EGRESS_HOT_SWITCH_PROBE_MAX:-4}
+# R3091（运营者：「出口候选改为无上限」）：2026-11-29 的热切换在 4 个 quota
+# 候选后直接放弃，而 candidates.tsv 里还有大量未尝试的出口。轮换必须和
+# select-proxy.sh 一样默认不限候选（0=不限），不能再用 4 个的固定上限。
+MAX_TRIES=${EGRESS_SELECT_MAX:-0}
 
 QUOTA_BLOCKED_FILE="$EGRESS_STATE_DIR/quota-blocked.txt"
 touch "$QUOTA_BLOCKED_FILE" 2>/dev/null || true
@@ -160,10 +161,12 @@ while IFS=$'\t' read -r kind target source; do
     continue
   fi
   tries=$((tries + 1))
-  # Same tuning as select-proxy: 8s is enough for a real inference answer. Quota
-  # rotations only sample EGRESS_QUOTA_PROBE_MAX relays (default 4); transport
-  # rotations keep the full 48-candidate budget.
-  [ "$tries" -gt "$MAX_TRIES" ] && { echo "rotate: candidate budget exhausted ($MAX_TRIES)"; break; }
+  # R3091: MAX_TRIES=0 means unlimited (same convention as select-proxy.sh).
+  # Only a positive explicit budget may stop the scan.
+  if [ "$MAX_TRIES" -gt 0 ] && [ "$tries" -gt "$MAX_TRIES" ]; then
+    echo "rotate: candidate budget exhausted ($MAX_TRIES)"
+    break
+  fi
 
   preflight_target="$([ "$kind" = direct ] && echo '' || echo "$target")"
   stable_egress=""
