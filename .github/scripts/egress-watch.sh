@@ -90,6 +90,17 @@ FAIL_DEDUPE_SECONDS=20
 STOP_DRAIN_MAX="${EGRESS_STOP_DRAIN_SECONDS:-60}"
 STOP_DRAIN_MIN="${EGRESS_STOP_DRAIN_MIN_SECONDS:-10}"
 STOP_DRAIN_POLL="${EGRESS_STOP_DRAIN_POLL_SECONDS:-2}"
+# R3088 (operator report 2026-11-29 18:55-19:41 local): the host froze after
+# the 10:53 hot switch. The last DB write was 10:57:53 UTC and the workflow
+# waited until the operator cancelled at 11:40. `timeout` only guards the
+# absolute budget (hours) and this watcher used to react only to log lines.
+# A separate probe now checks the session DB for an active turn with no
+# message/part writes; see no-progress-check.sh for the conservative rules.
+NO_PROGRESS_STOP_SECONDS="${NO_PROGRESS_STOP_SECONDS:-900}"
+NO_PROGRESS_POLL_SECONDS="${NO_PROGRESS_POLL_SECONDS:-60}"
+NO_PROGRESS_CHECK="${SCRIPT_DIR}/no-progress-check.sh"
+OPENCODE_DB="${OPENCODE_DB:-$HOME/.local/share/opencode/opencode.db}"
+NO_PROGRESS_PID=""
 
 fail_streak=0
 last_fail_at=0
@@ -218,6 +229,31 @@ stop_run() {
   pkill -KILL -f 'opencode --standalone' 2>/dev/null || true
   exit 0
 }
+
+# R3088: same stop sequence, but called from the no-progress watchdog
+# subshell. It must not `exit 0` (that would only end the subshell); the main
+# tail loop stays alive until run-opencode.sh reaps this watcher after OpenCode
+# exits. The stop marker is written first so the host can drain its outbound
+# queue; a second watcher that already stopped the round is a no-op.
+stop_run_no_progress() {
+  local why="$1"
+  [ -f "$STOP_FILE" ] && return 0
+  log "STOP: $why"
+  printf '%s\n' "$why" > "$STOP_FILE"
+  drain_before_stop
+  pkill -TERM -f 'opencode --standalone' 2>/dev/null || true
+  sleep 2
+  pkill -KILL -f 'opencode --standalone' 2>/dev/null || true
+}
+
+cleanup_no_progress() {
+  if [ -n "${NO_PROGRESS_PID:-}" ]; then
+    kill "$NO_PROGRESS_PID" 2>/dev/null || true
+    wait "$NO_PROGRESS_PID" 2>/dev/null || true
+    NO_PROGRESS_PID=""
+  fi
+}
+trap cleanup_no_progress EXIT
 
 # record_failure <quota|transport> <log-line>
 # Count one distinct failure per 20s window. A single provider failure often
@@ -645,6 +681,33 @@ last_path_check=$(egress_now)
 TAIL_ARGS=(-q -n +1 -F)
 if [ "${EGRESS_WATCH_TAIL_FROM_END:-0}" = "1" ]; then
   TAIL_ARGS=(-q -n 0 -F)
+fi
+
+# R3088: the no-progress probe runs beside the tail loop. It cannot live inside
+# `while read` because a frozen host produces no lines at all, so the loop would
+# block forever. The probe writes the same stop marker as quota/egress stops;
+# run-opencode.sh then ends the round through the normal relay path.
+if [ "${NO_PROGRESS_STOP_SECONDS:-0}" -gt 0 ] 2>/dev/null && [ -x "$NO_PROGRESS_CHECK" ]; then
+  (
+    while :; do
+      sleep "$NO_PROGRESS_POLL_SECONDS"
+      [ -f "$STOP_FILE" ] && exit 0
+      verdict=$(timeout 15 bash "$NO_PROGRESS_CHECK" "$OPENCODE_DB" "$NO_PROGRESS_STOP_SECONDS" 2>/dev/null || true)
+      case "$verdict" in
+        stop\ *)
+          log "no-progress watchdog: $verdict"
+          stop_run_no_progress "no host progress for ${NO_PROGRESS_STOP_SECONDS}s while a turn is active (${verdict#stop }); ending this round so the next run restarts"
+          exit 0
+          ;;
+        ok\ *) : ;;
+        *) log "no-progress watchdog: check failed (${verdict:-empty}); keeping the round" ;;
+      esac
+    done
+  ) &
+  NO_PROGRESS_PID=$!
+  log "no-progress watchdog: enabled (threshold=${NO_PROGRESS_STOP_SECONDS}s, poll=${NO_PROGRESS_POLL_SECONDS}s, db=$OPENCODE_DB)"
+else
+  log "no-progress watchdog: disabled (threshold=${NO_PROGRESS_STOP_SECONDS}, check=$NO_PROGRESS_CHECK)"
 fi
 
 while IFS= read -r line; do
