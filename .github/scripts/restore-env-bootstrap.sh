@@ -446,6 +446,12 @@ if raw:
         if not bid:
             print("::warning::TG_BOTS_EXTRA entry skipped (invalid id)")
             continue
+        # R3118（D4）：put() 对 >24 字 id 静默 return，但旧顺序先 write_env 再
+        # put，超长 id 会打出 "secret env written" 后从注册表消失，桥也因同一
+        # 上限过滤自动发现 → Bot 永远不上线。写盘前先拒绝，且不留 env。
+        if len(bid) > 24:
+            print(f"::warning::TG_BOTS_EXTRA entry skipped (id too long: {len(bid)} > 24)")
+            continue
         file_id = bid[3:] if bid.startswith("bot") and len(bid) > 3 else bid
         envp = os.path.expanduser(item.get("envFile") or f"{home}/.config/opencode/tg-bot{file_id}.env")
         label = env_value_safe(item.get("label") or bid, "label", bid)
