@@ -238,6 +238,36 @@ class SlimModeGitStateTest(unittest.TestCase):
             "恢复后 index 里的暂存版本不得被 HEAD 覆盖",
         )
 
+    def test_refresh_rechecks_staged_index_before_pack(self) -> None:
+        """R3130（D6）：index 之后的暂存差异必须让 pre-pack refresh 回退全量。"""
+        entry = index_targets(self.cfg)["snapshots"][0]
+        self.assertEqual(entry["mode"], "dirtar-slim", "干净工作树应先走 slim")
+
+        # index_targets 与 pack 之间的窗口：先暂存，再改工作树，使 index 与
+        # 工作树分叉。refresh_fingerprints 只重算 fp 时，slim 包会丢掉 staged blob。
+        (self.repo / "f.txt").write_text("staged\n", encoding="utf-8")
+        git(self.repo, "add", "f.txt")
+        (self.repo / "f.txt").write_text("worktree\n", encoding="utf-8")
+
+        refreshed = refresh_fingerprints(self.cfg)
+        self.assertEqual(
+            refreshed["snapshots"][0]["mode"],
+            "dirtar",
+            "pre-pack refresh 必须重新检查暂存差异，不能沿用旧 slim 模式",
+        )
+
+        self._capture_and_restore(refreshed)
+        restored = self.targets / "demo"
+        self.assertEqual(
+            (restored / "f.txt").read_text(encoding="utf-8").strip(),
+            "worktree",
+        )
+        self.assertEqual(
+            git(restored, "show", ":f.txt").stdout.strip(),
+            "staged",
+            "refresh 回退全量后，恢复出的暂存版本不得被 HEAD 覆盖",
+        )
+
     def test_linked_worktree_forces_full_mode_and_survives_restore(self) -> None:
         nested_origin = self.root / "nested.git"
         subprocess.run(["git", "init", "-q", "--bare", str(nested_origin)], check=True)

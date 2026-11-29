@@ -72,6 +72,15 @@ ck "R3120 slim 丢失暂存/linked worktree 状态必须回退全量" \
      && grep -Fq 'def test_staged_index_forces_full_mode_and_survives_restore' "$HERE/snapshot/tests/test_targets_index.py" \
      && grep -Fq 'def test_linked_worktree_forces_full_mode_and_survives_restore' "$HERE/snapshot/tests/test_targets_index.py" \
      && echo 1 || echo 0)"
+# R3130（D6）：index_targets 到 pack 之间仍有一个窗口；此时才出现的暂存差异/
+# 冲突/链接工作树不能被 refresh_fingerprints 忽略。pre-pack refresh 必须复用
+# _slim_loses_git_state 重新判定，否则 slim 包排除 .git 后 staged blob 被 HEAD 覆盖。
+ck "R3130 pre-pack refresh 必须重新检查暂存/linked worktree 状态" \
+  "$(grep -Fq 'def refresh_fingerprints(cfg: Config) -> dict[str, Any]:' "$HERE/snapshot/targets_index.py" \
+     && grep -Fq 'and _slim_loses_git_state(target, nested)' "$HERE/snapshot/targets_index.py" \
+     && grep -Fq 'if _has_unmerged(repo_dir):' "$HERE/snapshot/targets_index.py" \
+     && grep -Fq 'def test_refresh_rechecks_staged_index_before_pack' "$HERE/snapshot/tests/test_targets_index.py" \
+     && echo 1 || echo 0)"
 # R3009（D6）：旧 slim 包 carry 判据此前只比工作树 fp，commit 变不可达时
 # 恢复落本地 fallback。行为测试 + 两处生产本体必须一起钉住。
 ck "R3009 slim 包可达性行为/生产本体仍在（门禁自保护）" \

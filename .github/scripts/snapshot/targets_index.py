@@ -172,6 +172,8 @@ def _slim_loses_git_state(repo_dir: Path, nested: list[dict[str, str]]) -> bool:
     """True when the slim archive would drop state the worktree still needs."""
     if _has_linked_worktree(repo_dir):
         return True
+    if _has_unmerged(repo_dir):
+        return True
     if _has_staged_changes(repo_dir):
         return True
     return any(_has_staged_changes(repo_dir / str(n["dir"])) for n in nested)
@@ -416,6 +418,14 @@ def refresh_fingerprints(cfg: Config) -> dict[str, Any]:
                 entry.get("mode") == "dirtar-slim"
                 and bool(commit)
                 and not _commit_on_remote(target, commit)
+            )
+            # R3130（D6）：index_targets 到 pack 之间仍有一个窗口。此时才出现
+            # 暂存差异/冲突/链接工作树时，旧代码只重算 fp，slim 模式原样保留；
+            # capture 排除 .git 后，暂存 blob 在恢复时被 HEAD 覆盖。必须用与
+            # index_targets 相同的 _slim_loses_git_state 判据重新判定。
+            or (
+                entry.get("mode") == "dirtar-slim"
+                and _slim_loses_git_state(target, nested)
             )
         )
         if drift:
