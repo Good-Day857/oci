@@ -188,10 +188,34 @@ env_value_guard TG_BOT_TOKEN "${TG_BOT_TOKEN:-}"
 env_value_guard TG_ALLOWED_CHAT "${TG_ALLOWED_CHAT:-}"
 env_value_guard TG_PUSH_CHAT "${TG_PUSH_CHAT:-}"
 if [ -n "${TG_BOT_TOKEN:-}" ]; then
-  : > "$HOME/.opencode/tg.env"
-  printf 'TG_BOT_TOKEN=%s\n' "$TG_BOT_TOKEN" >> "$HOME/.opencode/tg.env"
-  if [ -n "${TG_ALLOWED_CHAT:-}" ]; then printf 'TG_ALLOWED_CHAT=%s\n' "$TG_ALLOWED_CHAT" >> "$HOME/.opencode/tg.env"; fi
-  if [ -n "${TG_PUSH_CHAT:-}" ]; then printf 'TG_PUSH_CHAT=%s\n' "$TG_PUSH_CHAT" >> "$HOME/.opencode/tg.env"; fi
+  # R3048（D2）：旧写法 `: >` 先截断再逐行 append，中途 SIGKILL/写盘失败会
+  # 留下空或半行 tg.env，而注册表 primary 条目照写 —— 下一轮桥读不到 token，
+  # 且 tokenless 状态可能被 run-end snapshot 回推覆盖好凭据。与同文件 Python
+  # write_env() 同口径：同目录临时文件 + 0600 + mv -f 原子替换；任一步失败
+  # 清临时文件并 fail closed，旧 tg.env 一个字节都不动。
+  tmp_env=$(mktemp "$HOME/.opencode/tg.env.tmp.XXXXXX") || {
+    echo "::error::bot primary: cannot create temp env file"
+    exit 1
+  }
+  if ! {
+    printf 'TG_BOT_TOKEN=%s\n' "$TG_BOT_TOKEN"
+    if [ -n "${TG_ALLOWED_CHAT:-}" ]; then printf 'TG_ALLOWED_CHAT=%s\n' "$TG_ALLOWED_CHAT"; fi
+    if [ -n "${TG_PUSH_CHAT:-}" ]; then printf 'TG_PUSH_CHAT=%s\n' "$TG_PUSH_CHAT"; fi
+  } > "$tmp_env"; then
+    rm -f "$tmp_env"
+    echo "::error::bot primary: failed to write temp env file"
+    exit 1
+  fi
+  chmod 600 "$tmp_env" || {
+    rm -f "$tmp_env"
+    echo "::error::bot primary: failed to chmod temp env file"
+    exit 1
+  }
+  mv -f "$tmp_env" "$HOME/.opencode/tg.env" || {
+    rm -f "$tmp_env"
+    echo "::error::bot primary: failed to replace tg.env"
+    exit 1
+  }
 else
   # R2543：token 应跨 CI 保存。本轮若没有 secret，保留环境包恢复出来的
   # tg.env（旧行为会 `: >` 清空 token，主 Bot 直接失联）。
