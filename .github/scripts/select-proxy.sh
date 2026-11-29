@@ -464,10 +464,15 @@ while [ "$i" -lt "${#KIND[@]}" ] && [ -z "$SELECTED_KIND" ]; do
       # Stop paying for lower-priority probes as soon as the winner is known.
       killed=0
       for rec2 in "${B_REC[@]:$pos}"; do
-        IFS='|' read -r _i2 _k2 _t2 _s2 _key2 _up2 pf2 pid2 <<< "$rec2"
+        # R3122: B_REC has 9 fields (the last is PREUSED). Reading only 8 made
+        # pid2="<pid>|<used>", so `kill` always failed and every lower-priority
+        # probe kept running after the winner was chosen. In zengate mode each
+        # leftover probe spends one more free message; in path mode it keeps
+        # hitting relays after selection. Read the 9th field and drop its meta.
+        IFS='|' read -r _i2 _k2 _t2 _s2 _key2 _up2 pf2 pid2 _used2 <<< "$rec2"
         if [ -n "${pid2:-}" ]; then
           if kill "$pid2" 2>/dev/null; then killed=$((killed + 1)); fi
-          rm -f "$pf2"
+          rm -f "$pf2" "$pf2.meta"
         fi
       done
       log "fast-exit after success (killed=$killed lower-priority probe(s))"
