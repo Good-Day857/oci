@@ -38,6 +38,7 @@ run_py() {
 
 # Behavioural guards (offline).
 run_py "python: freshness/absence/bridge guards" snapshot.tests.test_guards
+run_py "python: R2969/R3087 env-sync probe/apply contract" snapshot.tests.test_envsync
 run_py "python: SQLite install/recovery + archive diagnostics" snapshot.tests.test_pack
 run_py "python: R2959 tar rc=1 白名单门禁" snapshot.tests.test_capture
 run_py "python: R2960 pre-pack 目标索引漂移门禁" snapshot.tests.test_targets_index

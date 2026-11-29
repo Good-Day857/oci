@@ -314,6 +314,28 @@ class ProbeContractTest(unittest.TestCase):
         self.assertEqual(info.epoch, 0)
         self.assertIn("probe unknown", info.reason)
 
+    def test_command_not_found_keeps_branch_available(self) -> None:
+        # R3087（D2）：gh 未安装时 git clone 仍可能成功，不能把探测失败
+        # 当成 branch 不存在；否则会用旧 release 覆盖更新的 env-sync。
+        with mock.patch.object(
+            envsync, "gh_json", side_effect=SnapshotError("command not found: gh")
+        ):
+            info = probe(self.cfg)
+        self.assertTrue(info.available)
+        self.assertEqual(info.epoch, 0)
+        self.assertIn("probe unknown", info.reason)
+
+    def test_lowercase_not_found_is_unknown_not_missing(self) -> None:
+        # 小写 "not found" 不是 GitHub 的 404 形状；只有 "404"/"Not Found"
+        # 才禁用 branch。helper 缺失等错误仍按 unknown 尝试 branch。
+        with mock.patch.object(
+            envsync, "gh_json", side_effect=SnapshotError("helper not found")
+        ):
+            info = probe(self.cfg)
+        self.assertTrue(info.available)
+        self.assertEqual(info.epoch, 0)
+        self.assertIn("probe unknown", info.reason)
+
     def test_unparsable_date_keeps_branch_available(self) -> None:
         with mock.patch.object(
             envsync, "gh_json", return_value={"sha": "a" * 40, "date": "not-a-date"}

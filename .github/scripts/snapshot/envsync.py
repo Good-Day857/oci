@@ -75,12 +75,11 @@ def probe(cfg: Config) -> BranchInfo:
         )
     except Exception as exc:  # noqa: BLE001 - a missing branch is normal
         detail = str(exc)
-        missing = (
-            "404" in detail
-            or "Not Found" in detail
-            or "not found" in detail
-            or "command not found" in detail
-        )
+        # R3087（D2）：只把明确的 404 / "Not Found" 当作 branch 缺失。
+        # 旧判据还匹配小写 "not found"，`gh` 未安装时的
+        # "command not found: gh" 会被误判为 branch 不存在，直接跳过
+        # 可能更新的 env-sync 并用旧 release 覆盖（R2904 数据丢失类）。
+        missing = "404" in detail or "Not Found" in detail
         return BranchInfo(
             available=not missing,
             reason=f"branch missing ({detail})" if missing else f"probe unknown ({detail})",
