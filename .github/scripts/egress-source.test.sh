@@ -217,5 +217,52 @@ ck "egress-watch: TUI 历史 403 不再误拉黑出口" $?
 grep -qF 'zen/v1/models' "$HERE/egress-watch.sh"
 ck "egress-watch: 探针使用不计费的 models 端点" $?
 
+# R3132 (D8): egress-preflight-path.sh used to capture egress_trace_stable with
+# `$(...)`. That runs the function in a subshell, so EGRESS_TRACE_SEEN was lost
+# and the documented `unstable` reason was unreachable: every rotating relay
+# was mislabelled `transport`. Capture stdout through a file instead, and prove
+# both the rotating and the stable case with a local trace fixture.
+grep -qF 'egress_trace_stable "$KIND" "$TARGET" 8 > "$stable_file"' "$HERE/egress-preflight-path.sh"
+ck "R3132: path 预检用文件捕获 trace 结果（保留 EGRESS_TRACE_SEEN）" $?
+mkdir -p "$TD/trace"
+cat > "$TD/trace/server.py" <<'PY'
+import http.server, itertools, sys, threading
+ips = itertools.cycle(["198.51.100.1", "203.0.113.2"])
+lock = threading.Lock()
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path.startswith("/stable"):
+            ip = "198.51.100.1"
+        else:
+            with lock:
+                ip = next(ips)
+        body = ("ip=" + ip + "\n").encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *a):
+        pass
+http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+PY
+TRACE_PORT=$((22000 + RANDOM % 8000))
+python3 "$TD/trace/server.py" "$TRACE_PORT" >/dev/null 2>&1 &
+TRACE_PID=$!
+for _ in $(seq 1 50); do
+  curl -sS -m 1 -o /dev/null "http://127.0.0.1:$TRACE_PORT/stable" 2>/dev/null && break
+  sleep 0.1
+done
+ROT_OUT=$(EGRESS_TRACE_URL="http://127.0.0.1:$TRACE_PORT/rotate" \
+  bash "$HERE/egress-preflight-path.sh" relay "127.0.0.1:$TRACE_PORT" 2 2>/dev/null || true)
+[ "$ROT_OUT" = $'000\tunstable' ]
+ck "R3132: 轮换出口预检报告 unstable（不是 transport）" $?
+STABLE_OUT=$(EGRESS_TRACE_URL="http://127.0.0.1:$TRACE_PORT/stable" \
+  bash "$HERE/egress-preflight-path.sh" relay "127.0.0.1:$TRACE_PORT" 2 2>/dev/null || true)
+[ "$STABLE_OUT" = $'200\tpath_ok' ]
+ck "R3132: 稳定出口预检仍报告 path_ok" $?
+kill "$TRACE_PID" 2>/dev/null || true
+wait "$TRACE_PID" 2>/dev/null || true
+
 echo "egress-source: $([ "$fail" -eq 0 ] && echo PASS || echo FAIL)"
 exit "$fail"

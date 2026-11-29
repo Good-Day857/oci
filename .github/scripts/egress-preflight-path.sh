@@ -55,7 +55,18 @@ case "$KIND" in
   relay|http)
     # egress_trace_stable samples 8 parallel CONNECTs; a rotating relay must be
     # rejected because the real turn could land on a different (exhausted) IP.
-    if ! stable=$(EGRESS_TRACE_TIMEOUT="$TMO" egress_trace_stable "$KIND" "$TARGET" 8); then
+    #
+    # R3132: capture stdout through a file, NOT `$(...)`. A command substitution
+    # runs the function in a subshell, so EGRESS_TRACE_SEEN is lost and every
+    # rotating relay is mislabelled `transport` instead of `unstable` (the
+    # library comment explicitly warns callers about this).
+    stable_file=$(mktemp "${TMPDIR:-/tmp}/egress-path-stable.XXXXXX") || {
+      meta "mode=path"; meta "messages=0"
+      printf '000\ttransport\n'
+      exit 1
+    }
+    trap 'rm -f "$stable_file"' EXIT
+    if ! EGRESS_TRACE_TIMEOUT="$TMO" egress_trace_stable "$KIND" "$TARGET" 8 > "$stable_file"; then
       meta "mode=path"; meta "messages=0"
       case "${EGRESS_TRACE_SEEN:-}" in
         ""|unreachable|*unreachable*) printf '000\ttransport\n' ;;
@@ -63,6 +74,7 @@ case "$KIND" in
       esac
       exit 1
     fi
+    stable=$(cat "$stable_file")
     if [ -z "$stable" ]; then
       meta "mode=path"; meta "messages=0"
       printf '000\ttransport\n'
