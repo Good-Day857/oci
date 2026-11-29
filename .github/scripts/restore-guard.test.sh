@@ -81,6 +81,16 @@ ck "R3130 pre-pack refresh 必须重新检查暂存/linked worktree 状态" \
      && grep -Fq 'if _has_unmerged(repo_dir):' "$HERE/snapshot/targets_index.py" \
      && grep -Fq 'def test_refresh_rechecks_staged_index_before_pack' "$HERE/snapshot/tests/test_targets_index.py" \
      && echo 1 || echo 0)"
+# R3139（D6）：全量包带 .git/index；fingerprint 只看工作树，暂存 blob 与
+# 工作树相同或已覆盖回 HEAD 时 fp 不变。carry key 若不含 index，旧包被复用，
+# 恢复后暂存版本静默退回 HEAD。锁 index 摘要、carry key 字段与端到端夹具。
+ck "R3139 全量目标暂存 index 变化必须重打包 targets" \
+  "$(grep -Fq 'def index_digest(repo_dir: Path) -> str:' "$HERE/snapshot/targets_index.py" \
+     && grep -Fq 'return hashlib.sha256(proc.stdout or b"").hexdigest()' "$HERE/snapshot/targets_index.py" \
+     && grep -Fq '"index": str(entry.get("index") or "")' "$HERE/snapshotctl.py" \
+     && grep -Fq 'entry["index"] = index_digest(cfg.targets_dir / str(entry.get("dir") or ""))' "$HERE/snapshotctl.py" \
+     && grep -Fq 'def test_full_target_staged_index_change_forces_targets_repack' "$HERE/snapshot/tests/test_snapshot.py" \
+     && echo 1 || echo 0)"
 # R3009（D6）：旧 slim 包 carry 判据此前只比工作树 fp，commit 变不可达时
 # 恢复落本地 fallback。行为测试 + 两处生产本体必须一起钉住。
 ck "R3009 slim 包可达性行为/生产本体仍在（门禁自保护）" \

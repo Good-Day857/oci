@@ -151,6 +151,21 @@ def _has_staged_changes(repo_dir: Path) -> bool:
     return git(repo_dir, "diff", "--cached", "--quiet", timeout=30).returncode != 0
 
 
+def index_digest(repo_dir: Path) -> str:
+    """Digest the staged index (mode, blob id, stage, path).
+
+    `fingerprint()` intentionally hashes only HEAD/branch/worktree, so a blob
+    staged and then overwritten in the worktree leaves the fp unchanged.  A
+    full (`dirtar`) package still carries `.git/index`; the carry decision must
+    see that staged state or the previous package is reused and restore reverts
+    the staged version to HEAD.
+    """
+    proc = git(repo_dir, "ls-files", "-s", timeout=30)
+    if proc.returncode != 0:
+        return ""
+    return hashlib.sha256(proc.stdout or b"").hexdigest()
+
+
 def _has_linked_worktree(repo_dir: Path) -> bool:
     """True when a linked worktree or submodule checkout lives below root.
 

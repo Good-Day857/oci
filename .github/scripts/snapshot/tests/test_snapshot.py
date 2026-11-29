@@ -293,6 +293,55 @@ class SnapshotFlowTest(unittest.TestCase):
             "dirtar",
         )
 
+    def test_full_target_staged_index_change_forces_targets_repack(self) -> None:
+        # R3139（D6）：alpha 没有 remote，第一代是 dirtar 全量。暂存内容与工作树
+        # 相同的 blob 只存在 .git/index；fingerprint 只看 HEAD/branch/工作树，
+        # carry key 若不含 index，会把旧包带过来，恢复后暂存版本退回 HEAD。
+        self.publish()
+        first = self.manifests()[0]
+        index_path = self.sessions / "workspace-snapshots/index.json"
+        first_index = json.loads(index_path.read_text(encoding="utf-8"))
+        alpha = next(e for e in first_index["snapshots"] if e["dir"] == "alpha")
+        self.assertEqual(alpha["mode"], "dirtar")
+        self.assertEqual(first["targets"]["state"], "packed")
+
+        tracked = self.targets / "alpha" / "tracked.txt"
+        tracked.write_text("staged\n", encoding="utf-8")
+        _git(self.targets / "alpha", "add", "tracked.txt")
+        tracked.write_text("hello\n", encoding="utf-8")
+        self.assertEqual(
+            _git(self.targets / "alpha", "show", ":tracked.txt").stdout,
+            "staged\n",
+        )
+        self.assertNotEqual(
+            _git(self.targets / "alpha", "diff", "--cached", "--quiet", check=False).returncode,
+            0,
+            "index 必须与 HEAD 分叉",
+        )
+
+        self.publish(extra_env={"SNAPSHOT_ENV_FULL_CAPTURE": "never"})
+        newest = self.manifests()[0]
+        self.assertNotEqual(newest["generation"], first["generation"])
+        self.assertEqual(
+            newest["targets"]["state"],
+            "packed",
+            "全量目标的 .git/index 变了，不能沿用旧 targets 包",
+        )
+
+        restored_targets = self.tmp / "restored-targets-staged"
+        restored_targets.mkdir()
+        env = dict(self.env)
+        env["TARGETS_DIR"] = str(restored_targets)
+        proc = _run([sys.executable, CLI, "restore-targets"], cwd=self.tmp, env=env, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        restored = restored_targets / "alpha"
+        self.assertEqual(
+            _git(restored, "show", ":tracked.txt").stdout,
+            "staged\n",
+            "恢复后 index 里的暂存版本不得退回 HEAD",
+        )
+        self.assertEqual((restored / "tracked.txt").read_text(), "hello\n")
+
     def test_same_second_publishes_order_by_generation_not_random_token(self) -> None:
         # R2995（D2）：两代在同一秒发布时 created_at 相同，旧随机 token 会让
         # manifests()[0] 有时指向旧的 packed 包；generation 必须按发布顺序递增。

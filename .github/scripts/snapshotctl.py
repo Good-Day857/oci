@@ -40,6 +40,7 @@ from snapshot.restore import restore_env, restore_targets  # noqa: E402
 from snapshot.store import ReleaseStore  # noqa: E402
 from snapshot.targets_index import (  # noqa: E402
     entries_for_capture,
+    index_digest,
     index_targets,
     load_index,
     refresh_fingerprints,
@@ -239,6 +240,10 @@ def _entry_carry_key(entry: dict) -> str:
         {
             "dir": str(entry.get("dir") or ""),
             "fp": str(entry.get("fp") or ""),
+            # R3139（D6）：全量包带 .git/index；fp 只看工作树，暂存 blob 与
+            # 工作树相同或已覆盖回 HEAD 时 fp 不变。carry key 必须带上 index
+            # 摘要，否则旧包被复用，恢复后暂存版本静默退回 HEAD。
+            "index": str(entry.get("index") or ""),
             "mode": str(entry.get("mode") or "dirtar"),
             "commit": str(entry.get("commit") or ""),
             "repo": str(entry.get("repo") or ""),
@@ -251,11 +256,13 @@ def _entry_carry_key(entry: dict) -> str:
 
 
 def _targets_fingerprint(cfg: Config, index: dict) -> tuple[str, list[dict], str]:
-    entries = entries_for_capture(cfg, index)
+    entries = [dict(entry) for entry in entries_for_capture(cfg, index)]
     if not entries:
         return "", [], ""
     if any(not str(entry.get("fp") or "") for entry in entries):
         return "", entries, "mixed"
+    for entry in entries:
+        entry["index"] = index_digest(cfg.targets_dir / str(entry.get("dir") or ""))
     pairs = sorted(_entry_carry_key(entry) for entry in entries)
     digest = sha256_bytes(("\n".join(pairs) + "\n").encode())
     modes = {str(entry.get("mode") or "dirtar") for entry in entries}
