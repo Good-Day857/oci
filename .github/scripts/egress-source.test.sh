@@ -194,5 +194,15 @@ printf '{"url":"file:///etc/passwd"}\n' > "$PREF"
 [ "$(resolve_url https://env.example/list.txt)" = "https://env.example/list.txt" ]
 ck "非法偏好被忽略，不污染 curl" $?
 
+# R3074: the OpenCode TUI repaints the resumed session, including an older
+# `Provider request failed with HTTP 403` card. That repaint must be confirmed
+# by a zero-message probe before the watcher blacklists a healthy egress.
+grep -qF 'provider_auth_probe()' "$HERE/egress-watch.sh"
+ck "egress-watch: 403 先做零消息探针确认" $?
+grep -qF 'ignoring 403 text without a live 403 probe' "$HERE/egress-watch.sh"
+ck "egress-watch: TUI 历史 403 不再误拉黑出口" $?
+grep -qF 'zen/v1/models' "$HERE/egress-watch.sh"
+ck "egress-watch: 探针使用不计费的 models 端点" $?
+
 echo "egress-source: $([ "$fail" -eq 0 ] && echo PASS || echo FAIL)"
 exit "$fail"

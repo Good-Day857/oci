@@ -389,6 +389,23 @@ blacklist_selected() {
   fi
 }
 
+# R3074: the run log is the OpenCode TUI. On resume it repaints the session's
+# last screen, including an older `Provider request failed with HTTP 403` error
+# card. The watcher tailed that repaint as if it were a fresh provider failure,
+# blacklisted a healthy relay, and stopped the round in ~10s. Every run then
+# resumed the same poisoned session and repeated the false positive, so the
+# queued user message never reached the 120s hard-error recovery window.
+# Confirm a 403 with a zero-message probe through the same local proxy before
+# blacklisting; `/zen/v1/models` is not metered as an inference message.
+provider_auth_probe() {
+  curl -sS -o /dev/null -w '%{http_code}' \
+    --connect-timeout 5 -m "${EGRESS_AUTH_PROBE_TIMEOUT:-10}" \
+    --noproxy '' \
+    -x "http://127.0.0.1:${EGRESS_LOCAL_PORT}" \
+    "${EGRESS_AUTH_PROBE_URL:-https://opencode.ai/zen/v1/models}" \
+    2>/dev/null || true
+}
+
 # R3072: Cloudflare `Edge IP Restricted` (HTTP 403, error 1034) is an
 # egress-scoped hard block. Waiting cannot heal it, and the bridge's user-first
 # rule otherwise deadlocks the queued user message (2026-11-29 04:33: the
@@ -397,10 +414,21 @@ blacklist_selected() {
 # fresh egress instead of spending the budget on a blocked exit.
 provider_auth_stopped=0
 handle_provider_auth_block() {
-  local line="$1"
+  local line="$1" probe_code=""
   [ "$provider_auth_stopped" = "1" ] && return 0
+  if [ "${EGRESS_AUTH_CONFIRM:-1}" = "1" ] \
+     && [ "${EGRESS_WATCH_SKIP_EGRESS_PROBE:-0}" != "1" ]; then
+    probe_code=$(provider_auth_probe)
+    case "$probe_code" in
+      403) ;;
+      *)
+        log "ignoring 403 text without a live 403 probe (probe=${probe_code:-none}, upstream=$CUR_UP); stale TUI history"
+        return 0
+        ;;
+    esac
+  fi
   provider_auth_stopped=1
-  log "provider auth/edge block detected (upstream=$CUR_UP, selected_egress=${selected_egress:-?}): ${line:0:240}"
+  log "provider auth/edge block detected (probe=${probe_code:-skipped}, upstream=$CUR_UP, selected_egress=${selected_egress:-?}): ${line:0:240}"
   blacklist_selected "provider-auth-403-edge-ip" 21600 || true
   # R3073: a direct 403 is evidence the whole runner ASN is blocked. Persist a
   # bounded marker so the next selector skips direct immediately instead of
