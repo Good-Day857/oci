@@ -490,6 +490,12 @@ for bid, b in by.items():
 # the later one silently receives nothing (bot4 symptom on 2026-10-23: the
 # TG_BOT3_TOKEN and TG_BOT4_TOKEN secrets hold the same value).
 import hashlib
+# R3034（D4）：dedup 丢弃条目过去只从注册表移除，凭据文件仍留在自动发现
+# 目录里；下一次 restore / bridge 自动发现会把被丢弃的 bot 重新纳入候选，
+# 造成「注册表不要这个轮询者、实际却可能选中它」的分叉。记录被丢弃条目的
+# env 路径，dedup 完成后只清理自动发现目录 tg-bot*.env 的孤儿，且必须没有
+# 任何保留条目引用它，避免删掉运营者持有的自定义凭据文件。
+orphan_envs = set()
 seen_tok = {}
 seen_bid = {}
 dedup = {}
@@ -508,6 +514,8 @@ for bid, b in keep.items():
         h = hashlib.sha256(tok.encode()).hexdigest()
         if h in seen_tok:
             print(f"::warning::bot registry: drop {bid} (duplicate token of {seen_tok[h]}; set a distinct token secret)")
+            if p:
+                orphan_envs.add(os.path.expanduser(p))
             continue
         seen_tok[h] = bid
         # R2947（D4）：token 的数字前缀就是 Telegram bot id。与 add-bots.sh /
@@ -518,10 +526,28 @@ for bid, b in keep.items():
         if tid.isdigit():
             if tid in seen_bid and seen_bid[tid] != bid:
                 print(f"::warning::bot registry: drop {bid} (Telegram bot id {tid} already polled by {seen_bid[tid]}; rotate the token under that id instead)")
+                if p:
+                    orphan_envs.add(os.path.expanduser(p))
                 continue
             seen_bid[tid] = bid
     dedup[bid] = b
 keep = dedup
+
+# R3034（D4）：删除被丢弃条目的孤儿 env。只碰自动发现目录下、名字匹配
+# tg-bot*.env 且没有被任何保留条目引用的文件；best-effort，失败不阻塞。
+# 告警只带文件名不带 token，避免凭据进公开日志。
+kept_envs = {os.path.expanduser(b.get("envFile") or "") for b in keep.values()}
+discover_dirs = (f"{home}/.config/opencode", f"{home}/.opencode")
+for p in sorted(orphan_envs):
+    if not p or p in kept_envs or os.path.dirname(p) not in discover_dirs:
+        continue
+    if not re.fullmatch(r"tg-bot[a-z0-9_-]{1,24}\.env", os.path.basename(p), re.I):
+        continue
+    try:
+        os.unlink(p)
+        print(f"::warning::bot registry: removed orphan env {os.path.basename(p)} of dropped bot")
+    except OSError:
+        pass
 
 out = {"bots": list(keep.values())}
 fd, tmp = tempfile.mkstemp(prefix=".tg-bots.", dir=os.path.dirname(reg_path), text=True)
