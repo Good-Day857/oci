@@ -30,7 +30,11 @@ export EGRESS_PROBE_MODEL="${EGRESS_PROBE_MODEL:-$(egress_probe_model)}"
 REASON="${1:-quota}"
 [ "$REASON" = "--reason" ] && REASON="${2:-quota}"
 case "$REASON" in
-  quota)     TTL=1800 ;;  # 30m: anonymous free quota is IP-scoped; cool the limited IP down
+  # R3084: the 30m floor only applies when the provider gives no reset hint.
+  # A quota failure that carries Retry-After is extended to that window below,
+  # matching select-proxy.sh's R2565 rule (observed reset ~12.9-23h); otherwise
+  # the next run re-selects the same exhausted exit after 30m and burns a 429.
+  quota)     TTL=1800 ;;
   transport) TTL=1800 ;;  # 30m for dead relays
   manual)    TTL=600 ;;   # operator asked to move; only failed candidates cool down
   *)         TTL=3600  ;;
@@ -163,20 +167,28 @@ while IFS=$'\t' read -r kind target source; do
 
   preflight_target="$([ "$kind" = direct ] && echo '' || echo "$target")"
   stable_egress=""
+  ra=""
+  # R3084: capture the preflight meta for every engine. zengate/curl write the
+  # provider's Retry-After there; without reading it a quota-limited candidate
+  # is blacklisted for the fixed 30m TTL even when the provider says the reset
+  # is many hours away.
+  _meta="$EGRESS_STATE_DIR/rotate-preflight.$$"
+  rm -f "$_meta"
   if [ "$PROBE_ENGINE" = "path" ]; then
-    _meta="$EGRESS_STATE_DIR/rotate-preflight.$$"
-    rm -f "$_meta"
     _expected=""
     [ "$DIRECT_IP" != "unknown" ] && _expected="$DIRECT_IP"
     out=$(EGRESS_PREFLIGHT_META="$_meta" EGRESS_EXPECTED_IP="$_expected" \
       bash "$SCRIPT_DIR/egress-preflight-path.sh" "$kind" "$preflight_target" "$PREFLIGHT_TMO" 2>/dev/null || true)
     stable_egress=$(sed -n 's/^egress=//p' "$_meta" 2>/dev/null | tail -1)
-    rm -f "$_meta"
   elif [ "$PROBE_ENGINE" = "zengate" ]; then
-    out=$(bash "$SCRIPT_DIR/egress-preflight-zengate.sh" "$kind" "$preflight_target" "$PREFLIGHT_TMO" 2>/dev/null || true)
+    out=$(EGRESS_PREFLIGHT_META="$_meta" \
+      bash "$SCRIPT_DIR/egress-preflight-zengate.sh" "$kind" "$preflight_target" "$PREFLIGHT_TMO" 2>/dev/null || true)
   else
-    out=$(bash "$SCRIPT_DIR/egress-preflight.sh" "$kind" "$preflight_target" "$PREFLIGHT_TMO" 2>/dev/null || true)
+    out=$(EGRESS_PREFLIGHT_META="$_meta" \
+      bash "$SCRIPT_DIR/egress-preflight.sh" "$kind" "$preflight_target" "$PREFLIGHT_TMO" 2>/dev/null || true)
   fi
+  ra=$(sed -n 's/^retry_after=//p' "$_meta" 2>/dev/null | head -1)
+  rm -f "$_meta"
   code=${out%%$'\t'*}
   why=${out##*$'\t'}
   [ -n "$code" ] || code=000
@@ -231,15 +243,21 @@ while IFS=$'\t' read -r kind target source; do
   else
     failed_egress=""
   fi
+  # R3084: a quota 429 carries the provider's real reset window. Use the
+  # longer of the 30m floor and Retry-After, exactly like select-proxy.sh.
+  fail_ttl="$TTL"
+  if [ "$why" = "quota" ] && [ -n "$ra" ] && [ "$ra" -gt "$fail_ttl" ] 2>/dev/null; then
+    fail_ttl="$ra"
+  fi
   if [ "$why" = "quota" ]; then
     quota_fails=$((quota_fails + 1))
     quota_block_add "$key"
   else
     other_fails=$((other_fails + 1))
   fi
-  egress_bl_add "$key" "$failed_egress" "$why" "$TTL" || true
+  egress_bl_add "$key" "$failed_egress" "$why" "$fail_ttl" || true
   if [ "$EGRESS_BLACKLIST_ENABLED" = "1" ]; then
-    echo "rotate: candidate $kind $target failed code=$code reason=$why egress=${failed_egress:-?} (blacklist ${TTL}s)"
+    echo "rotate: candidate $kind $target failed code=$code reason=$why egress=${failed_egress:-?} (blacklist ${fail_ttl}s${ra:+ retry_after=${ra}s})"
   else
     echo "rotate: candidate $kind $target failed code=$code reason=$why egress=${failed_egress:-?} (blacklist disabled)"
   fi

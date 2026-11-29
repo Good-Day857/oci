@@ -93,7 +93,10 @@ all="$js $err"
 # exhausted egress for the real reset window instead of a fixed 6h.
 ra=""
 if [ -s "$HDR" ]; then
-  raw_ra=$(awk 'tolower($1)=="retry-after:" {gsub("\r",""); print $2}' "$HDR" | tail -1)
+  # R3084: keep the whole value. An HTTP-date contains spaces
+  # ("Wed, 21 Oct 2026 07:28:00 GMT"); splitting on whitespace leaves only
+  # "Wed," and the date conversion below silently drops the reset window.
+  raw_ra=$(awk 'tolower($1)=="retry-after:" {sub(/^[^:]*:[ \t]*/, ""); gsub("\r", ""); print}' "$HDR" | tail -1)
   if [ -n "$raw_ra" ]; then
     case "$raw_ra" in
       *[!0-9]*)
