@@ -19,10 +19,8 @@
 # Legacy evidence without an explicit userInitiated field keeps the old behavior.
 # R2814 (operator: "先修429换会话问题，全面排查"): "immediately" must be proven,
 # not assumed from a 24h marker. The guard now requires the durable first429At
-# to fall inside the seed's own first-turn window. Otherwise a successor that
-# ran healthily for hours is misclassified as DOA forever. R3075: attempts=1
-# (the one-shot recovery was spent) no longer re-enables chaining; a seed with
-# no healthy turn must never produce another successor.
+# to fall inside the seed's own first-turn window (and attempts<1). Otherwise a
+# successor that ran healthily for hours is misclassified as DOA forever.
 # R2915 (operator: "1个活跃会话：第一次429：换IP，如果直接第二次429，就换ip+会话；
 # 多个活跃会话，谁先429（绝对时间戳）就换谁会话并且换IP"):
 #   * the first 429 on a lone session only rotates the exit IP. The workflow's
@@ -88,24 +86,6 @@ SEED_DOA_WINDOW_MS="${ROLLOVER_SEED_DOA_WINDOW_MS:-600000}"
 case "$SEED_DOA_WINDOW_MS" in ''|*[!0-9]*) SEED_DOA_WINDOW_MS=600000 ;; esac
 [ "$SEED_DOA_WINDOW_MS" -gt 0 ] || SEED_DOA_WINDOW_MS=600000
 [ "$SEED_DOA_WINDOW_MS" -le 3600000 ] || SEED_DOA_WINDOW_MS=3600000
-# R3075（运营者：「现在全部都是429，检查换出口和换会话的协同」）：账号级额度墙
-# 期间不写换会话请求。不同会话、不同出口在同一个很远的 reset 窗口里都 429 时，
-# 新 successor 的首回合必然还是 429；继续写请求只会制造必死会话链。
-WALL_SH="${QUOTA_WALL_SCRIPT:-$(dirname "$0")/quota-wall.sh}"
-# 本轮只要有过真实健康回合，就不是账号级墙（至少有一个出口能用）；此时仍按
-# 正常 429 策略换出口/换会话。该判据与 egress-watch / run-opencode /
-# failure_guard 完全一致。
-if [ ! -f "${RUNNER_TEMP:-/tmp/opencode}/round-had-success" ] && [ -f "$WALL_SH" ]; then
-  _wall_out=$(GITHUB_RUN_ID="${GITHUB_RUN_ID:-}" bash "$WALL_SH" 2>/dev/null || true)
-  if printf '%s\n' "$_wall_out" | grep -q '^wall=1 '; then
-    echo "rollover: account-wide quota wall detected ($_wall_out); refusing to write another session switch" >&2
-    echo "rollover_candidates=0"
-    echo "rollover_actionable=0"
-    echo "rollover_mode=wall"
-    echo "rollover_triggered=0"
-    exit 0
-  fi
-fi
 # R2780: reuse the exact "can the bridge consume this request now?" gate so a
 # stopped/halted/offline Bot cannot monopolize the one request per round.
 _RO_PENDING="$(dirname "$0")/rollover-pending.sh"
@@ -314,14 +294,15 @@ if [ -d "$SEED_DIR" ] && [ "$CANDIDATE_N" -gt 0 ]; then
           if [ -s "$_seed" ]; then
             _seed_at=$(jq -r '.at // 0' "$_seed" 2>/dev/null || echo 0)
             case "$_seed_at" in ''|*[!0-9]*) _seed_at=0 ;; esac
+            _seed_attempts=$(jq -r '.attempts // 0' "$_seed" 2>/dev/null || echo 0)
+            case "$_seed_attempts" in ''|*[!0-9]*) _seed_attempts=0 ;; esac
             case "$_first" in ''|*[!0-9]*) _first=0 ;; esac
-            # R2814/R3075: a seed whose first-turn window still covers this 429
-            # may suppress the switch. first429At is durable and survives across
-            # runs; request time would drift after a pause. attempts=1 (the
-            # one-shot recovery was already spent) must NOT re-enable chaining:
-            # that is exactly how 2026-11-29 produced six dead successors.
+            # R2814: only an **unconsumed** seed whose first 429 happened in the
+            # seed's own turn may suppress the switch. first429At is durable and
+            # survives across runs; request time would drift after a pause.
             if [ "$_seed_at" -gt 0 ] \
                && [ $((_NOW_MS - _seed_at)) -le 86400000 ] \
+               && [ "$_seed_attempts" -lt 1 ] \
                && [ "$_first" -gt 0 ] \
                && [ "$_first" -ge $((_seed_at - 10000)) ] \
                && [ $((_first - _seed_at)) -le "$SEED_DOA_WINDOW_MS" ]; then
@@ -332,7 +313,7 @@ if [ -d "$SEED_DIR" ] && [ "$CANDIDATE_N" -gt 0 ]; then
         ;;
     esac
     if [ "$_skip" = 1 ]; then
-      echo "rollover: skip $(redact_sid "$_sid") (synthetic 429 on rollover successor's first turn; refusing to chain another dead successor)" >&2
+      echo "rollover: skip $(redact_sid "$_sid") (synthetic 429 on rollover successor's first turn; resume-once owns the one-shot retry)" >&2
       continue
     fi
     _FILTERED=$(printf '%s' "$_FILTERED" | jq -c \

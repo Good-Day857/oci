@@ -757,29 +757,6 @@ if hot_switch_enabled; then HOT_SWITCH_EFFECTIVE=1; fi
 HOT_SWITCH_REMAIN=$(remaining_seconds)
 HOT_SWITCH_TIME_OK=0
 if [ "$HOT_SWITCH_REMAIN" -gt "$HOT_SWITCH_GATE_MARGIN" ]; then HOT_SWITCH_TIME_OK=1; fi
-# R3075（运营者：「现在全部都是429，检查换出口和换会话的协同」）：在轮换出口
-# 之前先判断这是不是**账号级额度墙**。正常 429 是「会话 + IP」级：换出口/换会话
-# 能恢复。但免费额度在账号级耗尽时，每个新出口、每个 successor 的首回合都会
-# 拿到同一个 reset_at（实测 8 个 relay + 6 个新会话全部 ≈63200s 后重置）。
-# 这时继续热切换只会把所有出口拉黑、每分钟新建一个必死会话；直接结束本轮，
-# 由 workflow 暂停到 reset，watchdog 到点自动恢复。
-QUOTA_WALL_UNTIL=0
-if [ "${hot_switch_reason:-}" = "quota" ] && [ ! -f "$RUNNER_TEMP/round-had-success" ]; then
-  _QW_SH="$SCRIPT_DIR/quota-wall.sh"
-  [ -f "$_QW_SH" ] || _QW_SH="$GITHUB_WORKSPACE/.github/scripts/quota-wall.sh"
-  if [ -f "$_QW_SH" ]; then
-    _QW_OUT=$(GITHUB_RUN_ID="${GITHUB_RUN_ID:-}" bash "$_QW_SH" 2>/dev/null || true)
-    if printf '%s\n' "$_QW_OUT" | grep -q '^wall=1 '; then
-      QUOTA_WALL_UNTIL=$(printf '%s\n' "$_QW_OUT" | sed -n 's/.*until=\([0-9][0-9]*\).*/\1/p' | head -1)
-      case "$QUOTA_WALL_UNTIL" in ''|*[!0-9]*) QUOTA_WALL_UNTIL=0 ;; esac
-      say "hot switch: account-wide quota wall detected ($_QW_OUT); ending this round instead of rotating exits/sessions"
-      printf '%s\n' "quota wall: account-wide free-quota exhausted ($_QW_OUT); ending this round and pausing until reset instead of rotating exits/sessions" > "$EGRESS_DIR/stop"
-      hot_switch_reason=""
-      HOT_SWITCH_EFFECTIVE=0
-      rm -f "$EGRESS_DIR/hot-switch.request" 2>/dev/null || true
-    fi
-  fi
-fi
 if [ "$HOT_SWITCH_EFFECTIVE" = "1" ] && [ -n "$hot_switch_reason" ] \
    && [ "$HOT_COUNT" -lt "$HOT_SWITCH_MAX" ] && [ "$HOT_SWITCH_TIME_OK" = "1" ]; then
   say "hot switch: reason=$hot_switch_reason attempt=$((HOT_COUNT + 1))/$HOT_SWITCH_MAX remain=${HOT_SWITCH_REMAIN}s gate=${HOT_SWITCH_GATE_MARGIN}s; rotating egress without ending the CI round"

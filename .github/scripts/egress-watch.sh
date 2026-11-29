@@ -596,18 +596,6 @@ handle_quota() {
   retry_after=$(printf '%s' "$line" | sed -nE 's/.*retry_after_s=([0-9]+).*/\1/p' | head -1)
   ttl=21600
   if [ -n "$retry_after" ] && [ "$retry_after" -gt "$ttl" ] 2>/dev/null; then ttl="$retry_after"; fi
-  # R3075（运营者：「现在全部都是429，检查换出口和换会话的协同」）：如果这个 429
-  # 正好补全了账号级额度墙（多个会话、多个出口指向同一个很远的 reset），当前出口
-  # 不是原因。不要把它拉黑到 reset，直接结束本轮并交给 workflow 暂停。
-  if [ "$healthy_turn_seen" != "1" ] \
-     && [ ! -f "${RUNNER_TEMP:-/tmp/opencode}/round-had-success" ] \
-     && [ -f "$SCRIPT_DIR/quota-wall.sh" ]; then
-    wall_out=$(GITHUB_RUN_ID="${GITHUB_RUN_ID:-}" bash "$SCRIPT_DIR/quota-wall.sh" 2>/dev/null || true)
-    if printf '%s\n' "$wall_out" | grep -q '^wall=1 '; then
-      log "account-wide quota wall detected ($wall_out); not blacklisting $CUR_UP (this exit is not the cause)"
-      stop_run "quota wall: account-wide free-quota exhausted ($wall_out); ending this round; next run pauses until reset instead of rotating exits/sessions"
-    fi
-  fi
   if [ "$selected_at" -gt 0 ]; then
     if [ "$healthy_turn_seen" = "1" ]; then
       log "quota 429 after a healthy turn (upstream=$CUR_UP, selected_egress=${selected_egress:-?}, retry_after=${retry_after:-?}s, msg_at=$msg_at); blacklisting for ${ttl}s; probing current egress before stop"
