@@ -48,6 +48,19 @@ ck "R2985 R2959/R2960 行为测试类与方法仍在（门禁自保护）" \
   "$(grep -Fq 'class TarCreateExitCodeTest(unittest.TestCase):' "$HERE/snapshot/tests/test_capture.py" \
      && grep -Fq 'class RefreshFingerprintsTest(unittest.TestCase):' "$HERE/snapshot/tests/test_targets_index.py" \
      && grep -Fq 'def test_branch_remote_nested_drift_reindexes' "$HERE/snapshot/tests/test_targets_index.py" \
+     && grep -Fq 'def test_existing_non_git_target_is_dropped_from_index' "$HERE/snapshot/tests/test_targets_index.py" \
+     && grep -Fq 'def test_slim_target_losing_git_is_dropped_before_pack' "$HERE/snapshot/tests/test_targets_index.py" \
+     && grep -Fq 'def test_entries_for_capture_skips_non_git_target' "$HERE/snapshot/tests/test_targets_index.py" \
+     && echo 1 || echo 0)"
+# R3093（D6）：目标目录丢失 .git 后旧 slim 元数据仍留在 index，下一次恢复
+# 会把旧历史重新挂回；refresh 只刷 fp 掩盖漂移。生产清理/漂移判据与夹具一起锁。
+ck "R3093 丢失 .git 的现有目标必须从索引移除/恢复不复活旧历史" \
+  "$(grep -Fq 'drop non-git target' "$HERE/snapshot/targets_index.py" \
+     && grep -Fq 'not (target / ".git").exists()' "$HERE/snapshot/targets_index.py" \
+     && grep -Fq 'is not a git workspace' "$HERE/snapshot/targets_index.py" \
+     && grep -Fq 'def test_existing_non_git_target_is_dropped_from_index' "$HERE/snapshot/tests/test_targets_index.py" \
+     && grep -Fq 'def test_slim_target_losing_git_is_dropped_before_pack' "$HERE/snapshot/tests/test_targets_index.py" \
+     && grep -Fq 'def test_entries_for_capture_skips_non_git_target' "$HERE/snapshot/tests/test_targets_index.py" \
      && echo 1 || echo 0)"
 # R3009（D6）：旧 slim 包 carry 判据此前只比工作树 fp，commit 变不可达时
 # 恢复落本地 fallback。行为测试 + 两处生产本体必须一起钉住。

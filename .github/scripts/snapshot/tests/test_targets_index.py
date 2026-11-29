@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -14,6 +15,7 @@ sys.path.insert(0, str(SCRIPTS))
 
 from snapshot.config import Config  # noqa: E402
 from snapshot.targets_index import (  # noqa: E402
+    entries_for_capture,
     fingerprint,
     git_text,
     index_targets,
@@ -97,6 +99,54 @@ class RefreshFingerprintsTest(unittest.TestCase):
         self.assertNotEqual(got["snapshots"][0].get("nested"), sentinel)
         self.assertNotEqual(load_index(self.cfg)["snapshots"][0].get("nested"), sentinel,
                             "nested 哨兵值不得写回磁盘")
+
+    def test_existing_non_git_target_is_dropped_from_index(self) -> None:
+        """R3093（D6）：目录还在但 .git 被删，旧 slim 元数据必须丢弃。"""
+        entry = dict(load_index(self.cfg)["snapshots"][0])
+        shutil.rmtree(self.repo / ".git")
+
+        # refresh 必须把「.git 消失」当漂移并回退 index_targets，而不是把
+        # fp 刷成 head="" 后继续保留旧 commit/mode。
+        idx = refresh_fingerprints(self.cfg)
+        self.assertEqual(idx["snapshots"], [], "refresh 不得保留丢失 .git 的旧条目")
+        self.assertEqual(load_index(self.cfg)["snapshots"], [])
+
+        # 直接 index_targets 同样要丢弃；缺失目录仍按旧约定保留。
+        save_index(self.cfg, {"version": 3, "snapshots": [entry]})
+        idx = index_targets(self.cfg)
+        self.assertEqual(idx["snapshots"], [], "index_targets 不得保留现有非 git 目录")
+
+        shutil.rmtree(self.repo)
+        save_index(self.cfg, {"version": 3, "snapshots": [entry]})
+        idx = index_targets(self.cfg)
+        self.assertEqual(
+            [e["dir"] for e in idx["snapshots"]], ["demo"],
+            "缺失目录仍保留以便后续恢复",
+        )
+
+    def test_slim_target_losing_git_is_dropped_before_pack(self) -> None:
+        """R3093（D6）：slim 条目丢失 .git 后不得在恢复时复活旧 commit。"""
+        remote = Path(self.td.name) / "demo-origin.git"
+        subprocess.run(
+            ["git", "clone", "-q", "--bare", str(self.repo), str(remote)],
+            check=True,
+            capture_output=True,
+        )
+        git(self.repo, "remote", "add", "origin", str(remote))
+        index_targets(self.cfg)
+        entry = load_index(self.cfg)["snapshots"][0]
+        self.assertEqual(entry["mode"], "dirtar-slim", entry)
+        shutil.rmtree(self.repo / ".git")
+
+        idx = refresh_fingerprints(self.cfg)
+        self.assertEqual(idx["snapshots"], [], "slim 条目丢失 .git 后必须被移除")
+
+    def test_entries_for_capture_skips_non_git_target(self) -> None:
+        """R3093（D6）：即使索引陈旧，capture 也不能打包无法重建的目录。"""
+        entry = dict(load_index(self.cfg)["snapshots"][0])
+        shutil.rmtree(self.repo / ".git")
+        idx = {"version": 3, "snapshots": [entry]}
+        self.assertEqual(entries_for_capture(self.cfg, idx), [])
 
     def test_empty_index_is_not_treated_as_indexed(self) -> None:
         save_index(self.cfg, {"version": 3, "snapshots": []})

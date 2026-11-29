@@ -292,18 +292,25 @@ def index_targets(cfg: Config) -> dict[str, Any]:
         log(f"index target {name}: commit={commit[:12] or '-'} mode={mode} fp={fp[:12]}")
 
     # Keep entries for directories that are currently missing: restore will
-    # revive them from the next archive.  Only drop unsafe/symlink entries.
-    for name, entry in list(by_dir.items()):
+    # revive them from the next archive.  Existing paths that were not indexed
+    # this pass are not git targets any more (e.g. `.git` was removed): their
+    # old commit/mode must not survive, otherwise the next slim archive would
+    # make restore re-attach the old history (R3093, D6).
+    for name in list(by_dir):
         target = cfg.targets_dir / name
         if target.is_symlink():
             log(f"drop symlink target {name!r} from index")
             by_dir.pop(name, None)
             continue
-        if name not in seen and not target.exists():
-            # Missing target: keep the old entry so a later restore can
-            # resurrect it (the previous behaviour was deliberately
-            # conservative here).
+        if name in seen:
             continue
+        if target.exists():
+            log(f"drop non-git target {name!r} from index")
+            by_dir.pop(name, None)
+            continue
+        # Missing target: keep the old entry so a later restore can
+        # resurrect it (the previous behaviour was deliberately
+        # conservative here).
     index["snapshots"] = [by_dir[name] for name in sorted(by_dir)]
     save_index(cfg, index)
     log(f"target index: {len(index['snapshots'])} entr(y/ies)")
@@ -331,7 +338,23 @@ def refresh_fingerprints(cfg: Config) -> dict[str, Any]:
         if not isinstance(name, str) or not SAFE_DIR_RE.fullmatch(name):
             continue
         target = cfg.targets_dir / name
-        if target.is_symlink() or not target.is_dir():
+        if target.is_symlink():
+            # index_targets drops symlinks; force it to run instead of keeping
+            # the stale entry.
+            drifted.append(name)
+            continue
+        if not target.is_dir():
+            if target.exists():
+                # A file replaced the workspace; index_targets drops it.
+                drifted.append(name)
+            continue
+        if not (target / ".git").exists():
+            # R3093（D6）：the directory still exists but lost .git.  The
+            # git_text() probes below all return empty, so the old commit/mode
+            # would look unchanged and the next slim archive would resurrect
+            # the old history on restore.  Treat it as rebuild-metadata drift
+            # and let index_targets() drop the entry.
+            drifted.append(name)
             continue
         commit = git_text(target, "rev-parse", "HEAD", timeout=15)
         branch = git_text(target, "symbolic-ref", "--short", "HEAD", timeout=15)
@@ -376,6 +399,11 @@ def entries_for_capture(cfg: Config, index: dict[str, Any]) -> list[dict[str, An
         target = cfg.targets_dir / name
         if target.is_symlink() or not target.is_dir():
             warn(f"target {name} is missing; keeping its index entry for a later restore")
+            continue
+        if not (target / ".git").exists():
+            # R3093（D6）：defense in depth for a race between refresh and pack:
+            # never pack a workspace the restore path cannot rebuild.
+            warn(f"target {name} is not a git workspace; skipping it in this capture")
             continue
         out.append(entry)
     return out

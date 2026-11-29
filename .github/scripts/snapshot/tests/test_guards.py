@@ -121,7 +121,9 @@ class FreshnessGuardTest(unittest.TestCase):
         guard_bridge_version(self.cfg)
 
     def test_malformed_target_index_entries_are_ignored(self) -> None:
-        (self.cfg.targets_dir / "alpha").mkdir(parents=True)
+        # R3093（D6）：entries_for_capture 现在只接受真正的 git 目标；
+        # 这个夹具只关心畸形索引条目，给 alpha 一个 .git 以满足新前提。
+        (self.cfg.targets_dir / "alpha" / ".git").mkdir(parents=True)
         index = {
             "snapshots": [
                 None,
