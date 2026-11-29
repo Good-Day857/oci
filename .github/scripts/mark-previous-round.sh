@@ -28,6 +28,11 @@
 # This is cosmetic: any failure is a warning and exit 0. It must never stop the
 # loop or fail an otherwise healthy round.
 set -uo pipefail
+# This step is cosmetic and must never fail the loop. Older workflow revisions
+# invoked it with `bash -e`; errexit would abort on a tg-notify 429 at the
+# `out=$(...)` assignment before the rc handling below can downgrade it to a
+# warning, so disable errexit defensively even if a caller passes `-e`.
+set +e
 
 repo="${GITHUB_REPOSITORY:-}"
 run_id="${GITHUB_RUN_ID:-?}"

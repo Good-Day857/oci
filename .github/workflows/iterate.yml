@@ -233,7 +233,8 @@ jobs:
           GH_TOKEN: ${{ secrets.CROSS_PAT }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_PUSH_CHAT: ${{ secrets.TG_PUSH_CHAT }}
-        run: bash -e "$GITHUB_WORKSPACE/.github/scripts/mark-previous-round.sh"
+        # Cosmetic card edit: must never fail the round (tg-notify may return 429).
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/mark-previous-round.sh"
 
       - name: Resume loop on manual dispatch
         # R2513: a manual dispatch is an explicit "restart" signal. Previous
