@@ -244,6 +244,13 @@ ck "R3020: 重复顶层 description 取首个（与 R2987 同口径）" \
 # 会把内层 secret 当错误描述，通知降级/重试分支随之走错。
 ck "R2996: 前置嵌套 description 不覆盖顶层错误描述" \
   "$([ "$(notify_desc '{"parameters":{"description":"inner secret"},"ok":false,"description":"Bad Request: outer"}')" = 'Bad Request: outer' ] && echo yes)"
+# R3031（D3）：顶层 description 存在但为 null/对象时，旧实现打印空串后
+# shell 落到 sed 回退抓内层串，edit_via 会把含 not-found 的内层文本当错误
+# 描述走错分支。必须直接返回空且绝不回退。
+ck "R3031: 顶层 description=null 不回退到内层 description" \
+  "$([ -z "$(notify_desc '{"description":null,"parameters":{"description":"message to edit not found"}}')" ] && echo yes)"
+ck "R3031: 顶层 description 为对象时同样不回退" \
+  "$([ -z "$(notify_desc '{"description":{"text":"x"},"parameters":{"description":"message to edit not found"}}')" ] && echo yes)"
 ck "R2996: 非 JSON body 仍走 sed 回退（保真不丢描述）" \
   "$([ "$(notify_desc '{"ok":false,"description":"Bad Request: fallback"')" = 'Bad Request: fallback' ] && echo yes)"
 ck "R2988: retry_after 浮点向上取整并钳到 10" \

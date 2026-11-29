@@ -37,7 +37,15 @@ redact() {
     -e 's/(^|[^0-9A-Za-z_])bot[0-9]{8,10}:[A-Za-z0-9_-]{30,}/\1bot<telegram-token>/g' \
     -e 's/(Bearer[[:space:]]+)[A-Za-z0-9._-]+/\1<redacted>/g' \
     -e 's/(ses_[A-Za-z0-9_-]{4})[A-Za-z0-9_-]+/\1…/g' \
-    -e 's/(msg_[A-Za-z0-9_-]{4})[A-Za-z0-9_-]+/\1…/g'
+    -e 's/(msg_[A-Za-z0-9_-]{4})[A-Za-z0-9_-]+/\1…/g' \
+    -e 's#/bot[0-9]{5,}:[A-Za-z0-9_-]{8,}#/bot<redacted>#g' \
+    -e 's/\bbot[0-9]{5,}:[A-Za-z0-9_-]{8,}\b/bot<redacted>/g' \
+    -e 's/[0-9]{6,12}:[A-Za-z0-9_-]{30,}/<telegram-token>/g' \
+    -e 's/sk-[A-Za-z0-9_-]{12,}/<api-token>/g' \
+    -e 's/\b(Bearer)[[:space:]]+[A-Za-z0-9._~+/-]{12,}=*/\1 <bearer-token>/g' \
+    -e 's/([?&](api_key|apikey|access_token|token|key)=)[^&[:space:]"\x27<>]{6,}/\1<token>/gI'
+# R3032（D3）：与 tg-notify 的 redact_notify_text 六条规则逐字同源，
+# 覆盖 sk-/短 Bearer/apiKey 查询参数/短 bot token，避免旁支出口回显第三方凭据。
 }
 # R2668: public Actions logs are world-readable. Every diagnostic line goes
 # through redact() before it reaches stdout; keep the helper for plain echoes
@@ -169,7 +177,7 @@ if [ "$PROXY_READY" = 1 ]; then
   sleep 1
   if ! kill -0 "$WATCH_PID" 2>/dev/null && [ ! -f "$EGRESS_DIR/stop" ]; then
     echo "::error::egress watcher exited during startup without a stop marker; refusing to run OpenCode unmonitored"
-    tail -20 "$EGRESS_DIR/watch.log" 2>/dev/null || true
+    tail -20 "$EGRESS_DIR/watch.log" 2>/dev/null | redact || true
     exit 1
   fi
 else

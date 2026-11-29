@@ -163,10 +163,19 @@ except Exception:
     sys.exit(0)
 if not isinstance(data, dict):
     sys.exit(0)
+if "description" not in data:
+    sys.exit(0)
 value = data.get("description")
-if isinstance(value, str):
-    sys.stdout.write(value.replace("\\n", " ").replace("\\t", " "))
+# R3031（D3）：顶层键存在但值是 null/对象/空串时，旧实现打印空串，shell
+# 就落到 sed 回退抓内层 description（可复现：{"description":null,
+# "parameters":{"description":"message to edit not found"}} -> 内层串），
+# edit_via 会因此走错不可编辑分支。明确回传哨兵，禁止回退。
+if not isinstance(value, str) or not value:
+    sys.stdout.write("@NO_TOP_DESC@")
+    sys.exit(0)
+sys.stdout.write(value.replace("\\n", " ").replace("\\t", " "))
 ' 2>/dev/null) || v=""
+  if [ "$v" = "@NO_TOP_DESC@" ]; then return 0; fi
   if [ -n "$v" ]; then printf '%s' "$v"; return 0; fi
   printf '%s' "$body" \
     | sed -E 's/"description"[[:space:]]*:[[:space:]]*"/@DESC@"/' \
