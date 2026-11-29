@@ -18,6 +18,14 @@
 # Base request files are never modified. Safe to run with no directory/files.
 set +e
 REQ_DIR="${ROLLOVER_REQUEST_DIR:-${HOME:-/root}/.config/opencode/rollover-requests}"
+# R3053（D6）：Actions 日志所有人可读；文件名里的完整 ses_ id 不能原样 echo。
+# 与 write-rollover-requests.sh / bot-sessions-active.sh 用同一 8 字符截断口径。
+redact_sid() {
+  printf '%s' "$1" | sed -E 's/^(ses_[A-Za-z0-9_-]{4})[A-Za-z0-9_-]+$/\1…/'
+}
+# 日志里传的是 claim 文件名而不是裸 sid；先剥掉 .json/.claimed-* 后缀再交给
+# 同一个 redact_sid，避免为了适配文件名另写一份口径。
+claim_sid() { basename "$1" | sed -E 's/^(ses_[A-Za-z0-9_-]+)\.json.*$/\1/'; }
 [ -d "$REQ_DIR" ] || exit 0
 recovered=0
 dropped=0
@@ -26,12 +34,12 @@ for f in "$REQ_DIR"/*.json.claimed-*; do
   base="${f%%.claimed-*}"
   if [ -e "$base" ]; then
     rm -f "$f" 2>/dev/null && dropped=$((dropped + 1))
-    echo "dropped duplicate claimed rollover request: $(basename "$f")"
+    echo "dropped duplicate claimed rollover request: $(redact_sid "$(claim_sid "$f")")"
   elif mv -f "$f" "$base" 2>/dev/null; then
     recovered=$((recovered + 1))
-    echo "recovered orphaned rollover claim: $(basename "$f") -> $(basename "$base")"
+    echo "recovered orphaned rollover claim: $(redact_sid "$(claim_sid "$f")") -> $(redact_sid "$(claim_sid "$base")")"
   else
-    echo "::warning::could not recover orphaned rollover claim $(basename "$f")"
+    echo "::warning::could not recover orphaned rollover claim $(redact_sid "$(claim_sid "$f")")"
   fi
 done
 [ "$recovered" -gt 0 ] && echo "rollover claims recovered=$recovered dropped=$dropped"
