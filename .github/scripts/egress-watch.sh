@@ -389,6 +389,22 @@ blacklist_selected() {
   fi
 }
 
+# R3072: Cloudflare `Edge IP Restricted` (HTTP 403, error 1034) is an
+# egress-scoped hard block. Waiting cannot heal it, and the bridge's user-first
+# rule otherwise deadlocks the queued user message (2026-11-29 04:33: the
+# continuation session got 403 immediately; bot4 pinqueue stayed at 1 for 20m).
+# Blacklist the selected candidate and end the round so the next run selects a
+# fresh egress instead of spending the budget on a blocked exit.
+provider_auth_stopped=0
+handle_provider_auth_block() {
+  local line="$1"
+  [ "$provider_auth_stopped" = "1" ] && return 0
+  provider_auth_stopped=1
+  log "provider auth/edge block detected (upstream=$CUR_UP, selected_egress=${selected_egress:-?}): ${line:0:240}"
+  blacklist_selected "provider-auth-403-edge-ip" 21600 || true
+  stop_run "provider auth 403 / Cloudflare Edge IP Restricted on the selected egress (upstream=$CUR_UP); ending this round so the next run selects a fresh egress"
+}
+
 # current_egress_ip: ask the same proxy the OpenCode process uses. The probe
 # host must be a provider host: the local proxy only routes provider traffic
 # through the selected upstream, so www.cloudflare.com would always report the
@@ -611,6 +627,9 @@ while IFS= read -r line; do
     fi
   fi
   case "$line" in
+    *"Edge IP Restricted"*|*"error code: 1034"*|*"Provider request failed with HTTP 403"*)
+      handle_provider_auth_block "$line"
+      ;;
     *"Free usage limit reached"*|*"FreeUsageLimitError"*|*"free usage limit reached"*|*"provider.free-limit"*)
       handle_quota "$line"
       ;;
@@ -656,6 +675,6 @@ while IFS= read -r line; do
       log "provider tunnel closed (${line:0:220})"
       ;;
   esac
-done < <(tail "${TAIL_ARGS[@]}" -- "$PROXY_LOG" "$PLUGIN_LOG" 2>/dev/null)
+done < <(tail "${TAIL_ARGS[@]}" -- "$PROXY_LOG" "$PLUGIN_LOG" "$LOG" 2>/dev/null)
 
 log "watch end"
