@@ -85,6 +85,16 @@ _ro_halted() {
   jq -r '(.halted // [])[]? | select(type == "string")' "$f" 2>/dev/null || true
 }
 
+# R3085（D9）：unbound Bot 的 front/pinned 只是历史记录，不是当前活跃会话。
+# 它不能计入 active 数（否则唯一活跃会话的第一次 429 会被误判成多会话而直接
+# 换会话），也不能进入换会话候选。R2939 的 unbound 契约要求不跟随历史 front。
+# 注意：`_ro_bot_owns` 仍与桥侧 quotaForkMine 同口径（只看 front/pinned），
+# 不在这里改，避免 CI 认为请求不可执行、桥却仍认领的跨侧撕裂。
+_ro_bot_unbound() {
+  local f="$1"
+  [ "$(jq -r '.sessionMode // empty' "$f" 2>/dev/null || true)" = "unbound" ]
+}
+
 # Mirrors tg-bridge's quotaForkMine(): only the Bot whose persisted front or
 # pinned target is this session will claim the request. loop-ctl sids are NOT
 # an ownership source there, so a stale request whose front already moved is
@@ -308,16 +318,24 @@ rollover_sid_actionable() {
 # count: a rollover-disabled Bot still continues as a live alternative even
 # though it can never be selected for a switch.
 rollover_active_session_count() {
-  local id state sid n=0
+  local id state sid n=0 seen=$'\n'
   _ro_have_jq || { printf '0'; return 0; }
   while IFS=$'\t' read -r id state; do
     [ -n "$id" ] || continue
     sid=$(_ro_front "$state")
     [ -n "$sid" ] || sid=$(_ro_pinned "$state")
     [ -n "$sid" ] || continue
+    # R3085：unbound Bot 的历史 front 不是活跃会话，不能把单会话规则抬成多会话。
+    _ro_bot_unbound "$state" && continue
     bot_is_offline "$id" && continue
     _ro_bot_halted "$state" "$sid" && continue
     _ro_bot_stopped "$id" "$state" "$sid" && continue
+    # R3085：多会话规则按「不同会话」计数。primary/bot5 可以共用同一个会话
+    # （真实部署），按 Bot 计数会把唯一会话的第一次 429 误判成多会话而直接
+    # 换会话，而不是只换出口 IP。只有真正活跃的实例才登记，避免共用的第一个
+    # owner 已停止时把后面的活跃 owner 也一并跳过。
+    case "$seen" in *$'\n'"$sid"$'\n'*) continue ;; esac
+    seen="${seen}${sid}"$'\n'
     n=$((n + 1))
   done < <(_ro_bot_states)
   printf '%s' "$n"

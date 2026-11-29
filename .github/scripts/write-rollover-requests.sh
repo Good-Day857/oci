@@ -106,6 +106,11 @@ RUN="${GITHUB_RUN_ID:-}"
 SIDS=$(
   for st in "$CFG"/tg-chats.json "$CFG"/tg-chats-*.json; do
     [ -f "$st" ] || continue
+    # R3085（D9）：unbound Bot 的 front/pinned 只是历史记录，不参与换会话。
+    if [ "$(jq -r '.sessionMode // empty' "$st" 2>/dev/null || true)" = "unbound" ]; then
+      echo "rollover: skip $(basename "$st") (sessionMode=unbound)" >&2
+      continue
+    fi
     # R2650: the per-Bot toggle lives in that Bot's state file (missing = on).
     # A Bot turned off via the TG menu must not get a switch request at all.
     # NB: do NOT use jq's `//` here — `false // true` is true in jq.
