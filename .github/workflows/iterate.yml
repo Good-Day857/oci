@@ -172,6 +172,11 @@ jobs:
         # can change. Offline fixture; no network, no provider message.
         run: bash .github/scripts/egress-source.test.sh
 
+      - name: Self-test account-wide quota wall
+        # R3075: multiple sessions on multiple exits with the same far reset are
+        # an account wall, not an exit problem. Offline fixture; no network.
+        run: bash .github/scripts/quota-wall.test.sh
+
       - name: Self-test host tool switch
         # R2938: tg_file_send is enabled at host launch; hot reload cannot change
         # process env, so the export placement in run-opencode.sh is the gate.
@@ -253,10 +258,13 @@ jobs:
           gh variable set CI_FAIL_STREAK --body 0 --repo "$repo" >/dev/null 2>&1 || true
           gh variable set CI_EGRESS_STREAK --body 0 --repo "$repo" >/dev/null 2>&1 || true
           gh variable set CI_429_STREAK --body 0 --repo "$repo" >/dev/null 2>&1 || true
+          # R3075: a manual dispatch is an explicit override; do not let the
+          # watchdog auto-resume later from a stale quota-wall deadline.
+          gh variable set CI_QUOTA_WALL_UNTIL --body 0 --repo "$repo" >/dev/null 2>&1 || true
           paused=$(gh variable get CI_LOOP_PAUSED --repo "$repo" 2>/dev/null || echo "")
           if [ "$paused" = "true" ]; then
             gh variable set CI_LOOP_PAUSED --body false --repo "$repo" >/dev/null 2>&1 || true
-            echo "manual dispatch resumed the loop (CI_LOOP_PAUSED=false, CI_FAIL_STREAK=0, CI_429_STREAK=0)"
+            echo "manual dispatch resumed the loop (CI_LOOP_PAUSED=false, CI_FAIL_STREAK=0, CI_429_STREAK=0, CI_QUOTA_WALL_UNTIL=0)"
           else
             echo "manual dispatch reset CI_FAIL_STREAK and CI_429_STREAK; loop was not paused"
           fi
@@ -413,6 +421,7 @@ jobs:
           R2651_REPO: ${{ github.repository }}
           R2651_RUN_OUTCOME: ${{ steps.run_opencode.outcome }}
           R2651_WATCHER_STOP: ${{ steps.run_opencode.outputs.watcher_stop }}
+          R2651_WATCHER_REASON: ${{ steps.run_opencode.outputs.watcher_reason }}
           R2651_ROUND_SUCCESS: ${{ steps.run_opencode.outputs.round_success }}
           R2651_SOFT_SUCCESS: ${{ steps.run_opencode.outputs.soft_success }}
           R2651_SELECT_OUTCOME: ${{ steps.select_egress.outcome }}
@@ -480,6 +489,10 @@ jobs:
           repo="${R2651_REPO:-}"
           outcome="${R2651_RUN_OUTCOME:-}"
           watcher_stop="${R2651_WATCHER_STOP:-}"
+          watcher_reason="${R2651_WATCHER_REASON:-}"
+          if [ -z "$watcher_reason" ] && [ -f "$RUNNER_TEMP/egress/stop" ]; then
+            watcher_reason=$(tr '\n' ' ' < "$RUNNER_TEMP/egress/stop" 2>/dev/null | cut -c1-300)
+          fi
           round_success="${R2651_ROUND_SUCCESS:-}"
           soft_success="${R2651_SOFT_SUCCESS:-}"
           select_outcome="${R2651_SELECT_OUTCOME:-}"
@@ -613,7 +626,60 @@ jobs:
             start_snapshot
           fi
           egress_retry_policy() {
-            local cur next delay q429 rollover_actionable
+            local cur next delay q429 rollover_actionable wall_until wall_hint wall_out wall_script _rf
+            # R3075（运营者：「现在全部都是429，检查换出口和换会话的协同」）：
+            # 先看本轮 stop 原因，再用持久 429 证据独立复核（run-opencode 的
+            # 热切换可能没跑，或上一轮已经写下请求）。不同会话、不同出口在
+            # 同一个很远的 reset 窗口里都 429 时，不能按普通 egress-only 轮次
+            # 继续接力：每个新出口/新会话都会在首回合拿到同一个 reset。
+            # 暂停到 provider 的 reset，由 watchdog 到点自动恢复；本轮快照
+            # 仍要落盘，避免丢掉最后的 429 证据。
+            wall_out=""
+            wall_script="$GITHUB_WORKSPACE/.github/scripts/quota-wall.sh"
+            if [ -f "$wall_script" ]; then
+              wall_out=$(GITHUB_RUN_ID="${GITHUB_RUN_ID:-}" bash "$wall_script" 2>/dev/null || true)
+            fi
+            if { [ ! -f "$RUNNER_TEMP/round-had-success" ] && [ "$round_success" != "true" ]; } \
+               && { printf '%s' "${watcher_reason:-}" | grep -qiE 'quota wall' \
+                    || printf '%s\n' "$wall_out" | grep -q '^wall=1 '; }; then
+              wall_until=$(printf '%s\n%s\n' "${watcher_reason:-}" "$wall_out" \
+                | sed -n 's/.*until=\([0-9][0-9]*\).*/\1/p' | head -1)
+              case "$wall_until" in ''|*[!0-9]*) wall_until=0 ;; esac
+              if [ "$wall_until" -le 0 ] 2>/dev/null; then
+                wall_until=$(gh variable get CI_QUOTA_CARD_RESET --repo "$repo" 2>/dev/null || echo 0)
+                case "$wall_until" in ''|*[!0-9]*) wall_until=0 ;; esac
+              fi
+              if [ "$wall_until" -le 0 ] 2>/dev/null; then
+                # Provider 没给 retry_after：先按 6h 兜底，避免永久暂停。
+                wall_until=$(( $(date +%s) + 21600 ))
+              fi
+              cur=$(gh variable get CI_EGRESS_STREAK --repo "$repo" 2>/dev/null || echo 0)
+              case "$cur" in ''|*[!0-9]*) cur=0 ;; esac
+              next=$((cur + 1))
+              gh variable set CI_EGRESS_STREAK --body "$next" --repo "$repo" >/dev/null 2>&1 || true
+              gh variable set CI_LOOP_PAUSED --body true --repo "$repo" >/dev/null 2>&1 || true
+              gh variable set CI_QUOTA_WALL_UNTIL --body "$wall_until" --repo "$repo" >/dev/null 2>&1 || true
+              wall_hint=$(TZ="${TG_TZ:-Asia/Shanghai}" date -d "@$wall_until" '+%Y-%m-%d %H:%M %Z' 2>/dev/null || true)
+              # 额度墙期间保留自动请求没有意义：桥即使启动也会拒绝自动换会话。
+              # 手动请求（manual=true）不动，交给运营者显式处理。
+              if command -v jq >/dev/null 2>&1 && [ -d "$HOME/.config/opencode/rollover-requests" ]; then
+                for _rf in "$HOME/.config/opencode/rollover-requests"/ses_*.json; do
+                  [ -f "$_rf" ] || continue
+                  if jq -e '.manual != true' "$_rf" >/dev/null 2>&1; then
+                    rm -f "$_rf" 2>/dev/null || true
+                  fi
+                done
+              fi
+              echo "quota_evidence=true" >> "$GITHUB_OUTPUT"
+              echo "quota_wall=true" >> "$GITHUB_OUTPUT"
+              echo "quota_wall_until=${wall_until:-0}" >> "$GITHUB_OUTPUT"
+              echo "egress_retry=true" >> "$GITHUB_OUTPUT"
+              echo "egress_retry_count=$next" >> "$GITHUB_OUTPUT"
+              echo "::error::account-wide quota wall: multiple exits and sessions all returned 429 with the same reset window; CI_LOOP_PAUSED=true until ${wall_hint:-reset} (CI_QUOTA_WALL_UNTIL=${wall_until:-0}); no successor"
+              allow=false
+              start_snapshot
+              return 0
+            fi
             # R2728/R2729/R2732: quota evidence still marks the provider-429
             # card, but every round-end/stop notice now follows the per-Bot
             # switches (operator: "ci结束/开始/tg限流这些全局信息的开关").
@@ -1354,6 +1420,8 @@ jobs:
           R2651_SELECT_REASON: ${{ steps.select_egress.outputs.reason }}
           R2651_RESTORE_FAILED: ${{ steps.failure_guard.outputs.restore_failed }}
           R2651_QUOTA_ROUND_LIMIT: ${{ steps.failure_guard.outputs.quota_round_limit }}
+          R2651_QUOTA_WALL: ${{ steps.failure_guard.outputs.quota_wall }}
+          R2651_QUOTA_WALL_UNTIL: ${{ steps.failure_guard.outputs.quota_wall_until }}
           R2651_EGRESS_N: ${{ steps.failure_guard.outputs.egress_retry_count }}
           R2651_QUOTA_EVIDENCE: ${{ steps.failure_guard.outputs.quota_evidence }}
           R2651_RECOVERY_DISPATCHED: ${{ steps.failure_guard.outputs.recovery_dispatched }}
@@ -1372,6 +1440,9 @@ jobs:
           select_reason="${R2651_SELECT_REASON:-}"
           restore_failed="${R2651_RESTORE_FAILED:-}"
           quota_round_limit="${R2651_QUOTA_ROUND_LIMIT:-}"
+          quota_wall="${R2651_QUOTA_WALL:-}"
+          quota_wall_until="${R2651_QUOTA_WALL_UNTIL:-0}"
+          case "$quota_wall_until" in ''|*[!0-9]*) quota_wall_until=0 ;; esac
           egress_n="${R2651_EGRESS_N:-}"
           streak=$(gh variable get CI_FAIL_STREAK --repo "$repo" 2>/dev/null || echo "?")
           if [ "$quota_round_limit" = "true" ]; then
@@ -1419,6 +1490,12 @@ jobs:
             else
               reason="$reason；未接力"
             fi
+          elif [ "$quota_wall" = "true" ]; then
+            wall_hint=""
+            if [ "$quota_wall_until" -gt 0 ] 2>/dev/null; then
+              wall_hint=$(TZ="${TG_TZ:-Asia/Shanghai}" date -d "@$quota_wall_until" '+%Y-%m-%d %H:%M %Z' 2>/dev/null || true)
+            fi
+            reason="账号级额度墙（多出口/多会话同时 429），已暂停到 ${wall_hint:-额度重置}，到点自动恢复"
           elif [ "$quota_round_limit" = "true" ]; then
             reason="连续 3 轮 429，循环已暂停"
           elif [ "$watcher" = "true" ]; then

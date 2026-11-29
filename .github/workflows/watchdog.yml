@@ -38,9 +38,31 @@ jobs:
           # pinned to main regardless of the default branch.
           echo "watchdog ref check: ref=${{ github.ref_name }} default_branch=${{ github.event.repository.default_branch }}"
           paused=$(gh variable get CI_LOOP_PAUSED --repo "$repo" 2>/dev/null || echo false)
+          # R3075：额度墙到点恢复时，最近一次 run 往往正是被运营者取消掉的
+          # 风暴轮。此时不能再走下面的「latest=cancelled 视为运营者停止」分支，
+          # 否则 watchdog 刚清掉暂停又立刻暂停，永远恢复不了。
+          resumed_from_wall=false
           if [ "$paused" = "true" ]; then
-            echo "CI_LOOP_PAUSED=true; watchdog will not restart the loop"
-            exit 0
+            # R3075：账号级额度墙的暂停带 CI_QUOTA_WALL_UNTIL；到点自动恢复。
+            # 没有该变量（或为 0）的暂停仍是运营者手动停止，watchdog 不碰。
+            wall_until=$(gh variable get CI_QUOTA_WALL_UNTIL --repo "$repo" 2>/dev/null || echo 0)
+            case "$wall_until" in ''|*[!0-9]*) wall_until=0 ;; esac
+            now=$(date +%s)
+            if [ "$wall_until" -gt 0 ] 2>/dev/null; then
+              if [ "$now" -lt "$wall_until" ]; then
+                echo "CI_LOOP_PAUSED=true (quota wall until $(TZ=Asia/Shanghai date -d "@$wall_until" '+%Y-%m-%d %H:%M %Z' 2>/dev/null || echo "$wall_until")); watchdog will resume after reset"
+                exit 0
+              fi
+              echo "::notice::quota wall reset reached (until=$wall_until); clearing pause and restarting the loop"
+              gh variable set CI_LOOP_PAUSED --body false --repo "$repo" >/dev/null 2>&1 || true
+              gh variable set CI_QUOTA_WALL_UNTIL --body 0 --repo "$repo" >/dev/null 2>&1 || true
+              gh variable set CI_EGRESS_STREAK --body 0 --repo "$repo" >/dev/null 2>&1 || true
+              gh variable set CI_429_STREAK --body 0 --repo "$repo" >/dev/null 2>&1 || true
+              resumed_from_wall=true
+            else
+              echo "CI_LOOP_PAUSED=true (operator stop); watchdog will not restart the loop"
+              exit 0
+            fi
           fi
           # queued / in_progress / pending / waiting are all "a successor exists".
           live=$(gh run list --repo "$repo" --workflow iterate.yml --limit 20 \
@@ -54,10 +76,13 @@ jobs:
           # watchdog 也把它当作运营者停止信号，不自动重启。手动 dispatch 仍是恢复入口。
           latest=$(gh run list --repo "$repo" --workflow iterate.yml --limit 1 \
                      --json conclusion --jq '.[0].conclusion // ""' 2>/dev/null || echo "")
-          if [ "$latest" = "cancelled" ]; then
+          if [ "$latest" = "cancelled" ] && [ "$resumed_from_wall" != "true" ]; then
             gh variable set CI_LOOP_PAUSED --body true --repo "$repo" >/dev/null 2>&1 || true
             echo "::notice::latest iterate run was cancelled; treating it as an operator stop (no restart)"
             exit 0
+          fi
+          if [ "$latest" = "cancelled" ] && [ "$resumed_from_wall" = "true" ]; then
+            echo "::notice::latest iterate run was cancelled while the quota wall was active; resuming after reset"
           fi
           # A disabled workflow cannot be dispatched (R921: 422 disabled workflow).
           # `gh workflow view` has no --json in the runner's gh; list supports it.
