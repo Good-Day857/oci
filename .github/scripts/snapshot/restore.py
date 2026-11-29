@@ -279,6 +279,14 @@ def _apply_staged_env(cfg: Config, stage: Path) -> None:
         "/.gitconfig",
         "/.git-credentials",
         "/work",
+        # R3135: a legacy env package can predate the env-sync exclusions.
+        # service.json is host-managed (stale pid/version makes the new host
+        # fail its 5s self-check and shut down); locks/pty are process-local
+        # runtime state.  Never install them from any package generation.
+        "/.local/state/opencode/service.json",
+        "/.local/state/opencode/locks",
+        "/.local/state/opencode/pty",
+        "/.config/opencode/service.json",
     ]
     # The v3 env archive never contains the DB (it is a separate section) and
     # the legacy stage moved it out.  Keep rsync's DB handling off so the

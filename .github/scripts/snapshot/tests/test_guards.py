@@ -18,6 +18,7 @@ from snapshot.config import Config  # noqa: E402
 from snapshot.envsync import BranchInfo  # noqa: E402
 from snapshot.restore import (  # noqa: E402
     EnvCandidate,
+    _apply_staged_env,
     assert_absence_not_stale,
     branch_is_preferred,
     guard_bridge_version,
@@ -119,6 +120,38 @@ class FreshnessGuardTest(unittest.TestCase):
             guard_bridge_version(self.cfg)
         (live / "version.ts").write_text('export const BRIDGE_VERSION = "r100";\n')
         guard_bridge_version(self.cfg)
+
+    def test_apply_staged_env_never_installs_host_runtime_state(self) -> None:
+        # R3135: legacy env releases can contain service.json/locks/pty (they
+        # predate the env-sync exclusions).  Applying them over a fresh host
+        # makes the host fail its 5s self-check and shut down (R2739 incident).
+        stage = self.tmp / "stage-env"
+        home = stage / "home"
+        volatile = {
+            ".local/state/opencode/service.json": '{"pid":111}',
+            ".local/state/opencode/locks/l": "stale-lock",
+            ".local/state/opencode/pty/p1/sock": "stale-pty",
+            ".config/opencode/service.json": '{"pid":222}',
+        }
+        for rel, text in volatile.items():
+            path = home / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        keep = {
+            ".config/opencode/tg-bots.json": '{"bots":[]}',
+            ".opencode/keep.txt": "keep",
+        }
+        for rel, text in keep.items():
+            path = home / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+
+        _apply_staged_env(self.cfg, stage)
+
+        for rel in volatile:
+            self.assertFalse((self.home / rel).exists(), f"restored volatile {rel}")
+        for rel, text in keep.items():
+            self.assertEqual((self.home / rel).read_text(), text, rel)
 
     def test_malformed_target_index_entries_are_ignored(self) -> None:
         # R3093（D6）：entries_for_capture 现在只接受真正的 git 目标；
