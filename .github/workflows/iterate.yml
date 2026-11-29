@@ -361,10 +361,14 @@ jobs:
           BUDGET_SECONDS: ${{ github.event.inputs.recovery == 'true' && (github.event.inputs.budget_seconds != '0' && github.event.inputs.budget_seconds || '1800') || inputs.budget_seconds }}
           EGRESS_BLACKLIST_ENABLED: "1"
           EGRESS_PREFLIGHT_TIMEOUT: "20"
-          # R2884: the hot-switch rotation in run-opencode.sh must use the same
-          # preflight mode as the run's initial selection. Default path spends
-          # no provider message; zengate is the opt-in real-inference probe.
+          # R2884/R3076: initial selection may use the zero-message path probe
+          # (the first real turn is the quota test), but a hot switch must prove
+          # the new exit can serve an inference turn. The path probe returns 200
+          # for an exhausted exit; 2026-11-29 rotated through 5 such relays.
+          # zengate performs a nonce-verified real completion and fails closed
+          # if the probe server cannot start.
           EGRESS_PREFLIGHT_MODE: ${{ vars.EGRESS_PREFLIGHT_MODE || 'path' }}
+          EGRESS_HOT_SWITCH_PREFLIGHT_MODE: ${{ vars.EGRESS_HOT_SWITCH_PREFLIGHT_MODE || 'zengate' }}
           # Option C: one-shot resume after a CI restart, independent of the
           # auto-continue loop. Default on; set repository variable
           # CI_RESUME_ONCE=0 to disable. RESUME_ONCE_FORCE=1 lets it run even

@@ -44,7 +44,20 @@ ck "select-proxy: zengate 启动失败时实际引擎回落 curl" $?
 grep -qF 'egress_write_state "$SELECTED_KIND" "$SELECTED_UP" "$SELECTED_EGRESS" "$SELECTED_SOURCE" "${DIRECT_IP:-unknown}" "$PROBE_ENGINE"' "$SEL"
 ck "select-proxy: 状态落盘写实际引擎 PROBE_ENGINE（非请求模式）" $?
 grep -qF 'egress_write_state "$kind" "$up" "$egress" "$source" "$DIRECT_IP" "$PROBE_ENGINE"' "$ROT"
-ck "egress-rotate: 热切换沿用同一 PROBE_ENGINE 口径" $?
+ck "egress-rotate: 状态落盘写实际引擎 PROBE_ENGINE" $?
+# R3076（运营者：「检查一下热切换出口有没有200检查（依赖zengate）」）：
+# path 预检对已耗尽额度的出口也返回 200，热切换必须默认用 zengate 真实 200。
+grep -qF 'PROBE_ENGINE="${EGRESS_HOT_SWITCH_PREFLIGHT_MODE:-zengate}"' "$ROT"
+ck "egress-rotate: 热切换默认 zengate 真实 200（不再默认 path）" $?
+grep -qF 'EGRESS_HOT_SWITCH_PREFLIGHT_MODE: ${{ vars.EGRESS_HOT_SWITCH_PREFLIGHT_MODE || '\''zengate'\'' }}' "$WF"
+ck "workflow: 热切换预检模式默认 zengate 可被仓库变量覆盖" $?
+grep -qF 'refusing to hot-switch without a real 200 check' "$ROT"
+ck "egress-rotate: zengate 不可用时 fail closed，不回落 path" $?
+if grep -qF 'falling back to zero-message path preflight' "$ROT"; then
+  ck "egress-rotate: 已移除 zengate 失败回退 path" 1
+else
+  ck "egress-rotate: 已移除 zengate 失败回退 path" 0
+fi
 
 # 2) Parse the real shipped function with an offline fixture: CRLF, #CC suffix,
 #    surrounding spaces, duplicates, invalid rows. The new URL uses this exact

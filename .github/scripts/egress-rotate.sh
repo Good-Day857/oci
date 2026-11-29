@@ -8,8 +8,9 @@
 #
 # Move the local CONNECT proxy to the next candidate that passes the preflight.
 # The current candidate is skipped first, so a quota-exhausted relay is not
-# retried immediately. With the default path preflight this spends no provider
-# message; set EGRESS_PREFLIGHT_MODE=zengate to use the real-OpenCode probe.
+# retried immediately. Hot switching defaults to the real-OpenCode (zengate)
+# probe: a path-only 200 only proves the tunnel is up, not that the candidate
+# can serve an inference turn.
 #
 # Usage: egress-rotate.sh [--reason quota|manual|transport|http]
 #
@@ -41,25 +42,38 @@ mkdir -p "$EGRESS_STATE_DIR"
 [ -f "$EGRESS_CANDIDATES_FILE" ] || { echo "rotate: no candidate list"; exit 1; }
 
 PREFLIGHT_TMO="${EGRESS_PREFLIGHT_TIMEOUT:-20}"
-# R2884: use the same preflight mode as the run's selection. The default
-# zero-message path probe is important here: a hot switch happens right after a
-# quota 429, and a real-inference probe on the new exit could spend the fresh
-# message and reproduce "probe 200, real turn 429".
-PROBE_ENGINE="${EGRESS_PREFLIGHT_MODE:-path}"
+# R3076（运营者：「检查一下热切换出口有没有200检查（依赖zengate）」）：
+# 热切换必须验证候选出口能完成一次真实推理，而不是只验证隧道可达。path 预检
+# 对已耗尽额度的出口同样返回 200；2026-11-29 06:19–06:27 连续 5 次热切换都只
+# 做了 path 预检，切换后真实回合仍多次 429。这里默认改用 zengate（nonce 校验
+# 的真实 200）。
+# 初始选出口仍可用 path（第一回合本身就是额度测试），两者不再共用同一个开关。
+# 诊断时可显式设 EGRESS_HOT_SWITCH_PREFLIGHT_MODE=path，但生产默认必须是 zengate。
+PROBE_ENGINE="${EGRESS_HOT_SWITCH_PREFLIGHT_MODE:-zengate}"
 case "$PROBE_ENGINE" in
   path|zengate|curl) ;;
-  *) echo "rotate: warning: unknown EGRESS_PREFLIGHT_MODE=$PROBE_ENGINE; using path"; PROBE_ENGINE=path ;;
+  *)
+    echo "rotate: error: unknown EGRESS_HOT_SWITCH_PREFLIGHT_MODE=$PROBE_ENGINE; refusing to switch without a known probe" >&2
+    exit 64
+    ;;
 esac
 if [ "$PROBE_ENGINE" = "zengate" ]; then
+  # Match the selector's gateway timeout. The probe server's default is 20s,
+  # which can cut off a slow but healthy provider answer and turn a usable exit
+  # into a false transport failure during a hot switch.
+  export EGRESS_PROBE_REQUEST_TIMEOUT_MS="${EGRESS_PROBE_REQUEST_TIMEOUT_MS:-45000}"
   if bash "$SCRIPT_DIR/egress-probe-server.sh" start; then
     trap 'bash "$SCRIPT_DIR/egress-probe-server.sh" stop' EXIT
-    echo "rotate: preflight engine=zengate model=$EGRESS_PROBE_MODEL (real OpenCode, fresh session per candidate)"
+    echo "rotate: preflight engine=zengate model=$EGRESS_PROBE_MODEL (real OpenCode, nonce-verified 200 per candidate)"
   else
-    echo "rotate: warning: zengate probe unavailable; falling back to zero-message path preflight"
-    PROBE_ENGINE=path
+    # Fail closed: switching to an unverified exit is exactly what produced the
+    # 2026-11-29 path-200-then-429 storm. Keep the current egress and end the
+    # round instead of silently falling back to a probe that cannot see quota.
+    echo "rotate: error: zengate probe unavailable; refusing to hot-switch without a real 200 check" >&2
+    exit 1
   fi
 else
-  echo "rotate: preflight engine=$PROBE_ENGINE (path spends no provider message)"
+  echo "rotate: preflight engine=$PROBE_ENGINE (diagnostic mode; path spends no provider message)"
 fi
 
 CUR_KIND=$(jq -r '.kind // "direct"' "$EGRESS_STATE_FILE" 2>/dev/null || echo direct)
