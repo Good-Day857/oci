@@ -1,4 +1,8 @@
 name: iterate
+# R3052（D5）：把派发来源固化进 run-name，取消分支据此辨认「本桥派发的继任
+# run」。gh run list --json 不暴露 workflow_dispatch inputs，run-name 是唯一
+# 离线可断言、运行时可读的载体；缺 recovery_run 的 run 一律不算继任。
+run-name: "iterate event=${{ github.event_name }} relay=${{ github.event.inputs.relay }} recovery_run=${{ github.event.inputs.recovery_run }}"
 
 on:
   workflow_dispatch:
@@ -904,15 +908,13 @@ jobs:
             # in progress (the old run was superseded), pausing here kills that
             # successor and falsely reports "no successor". Use the same
             # in-flight definition as watchdog.yml, excluding this run.
+            # R3052（D5）：只认本桥派发、且 recovery_run 指向当前 run 的继任者。
+            # 判据放在 .github/scripts/cancelled-successor.jq，离线夹具可直接跑；
+            # 文件缺失/jq 失败 → 空串 → CI_LOOP_PAUSED=true（fail closed）。
             cancelled_successor=$(gh run list --repo "$repo" --workflow iterate.yml --limit 20 \
-              --json databaseId,status 2>/dev/null \
-              | jq -r --arg self "${GITHUB_RUN_ID:-}" '
-                  [ .[]
-                    | select((.databaseId|tostring) != $self)
-                    | select(.status == "in_progress" or .status == "queued"
-                             or .status == "pending" or .status == "waiting"
-                             or .status == "requested") ]
-                  | (.[0].databaseId // empty) | tostring' 2>/dev/null || true)
+              --json databaseId,status,event,displayTitle 2>/dev/null \
+              | jq -r --arg self "${GITHUB_RUN_ID:-}" \
+                  -f "$GITHUB_WORKSPACE/.github/scripts/cancelled-successor.jq" 2>/dev/null || true)
             if [ -n "$cancelled_successor" ]; then
               echo "cancelled_successor=$cancelled_successor" >> "$GITHUB_OUTPUT"
               echo "::notice::run cancelled but successor run $cancelled_successor is already queued/in_progress; leaving CI_LOOP_PAUSED unchanged and suppressing relay"
