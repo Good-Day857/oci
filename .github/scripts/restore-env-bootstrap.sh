@@ -529,7 +529,13 @@ orphan_envs = set()
 seen_tok = {}
 seen_bid = {}
 dedup = {}
-for bid, b in keep.items():
+# R3137（D4）：桥 readRegistry 在去重前把 primary 归一到首位（R3127），同 token /
+# 同 bot id 冲突由 primary 胜出。restore 过去按注册表原序先到先得：primary 排在
+# bot3 后面时会被丢掉，注册表留下一个 setup 必然丢弃的 bot3，primary 的
+# label/pushChat 等元数据也一起丢失。这里与桥同口径，primary 先处理；其余条目
+# 仍保持注册表顺序。
+ordered = sorted(keep.items(), key=lambda kv: 0 if kv[0] == "primary" else 1)
+for bid, b in ordered:
     p = b.get("envFile")
     tok = ""
     if p:
@@ -551,7 +557,7 @@ for bid, b in keep.items():
         # R2947（D4）：token 的数字前缀就是 Telegram bot id。与 add-bots.sh /
         # 桥的 R2571 单轮询者判据保持一致：换了 secret 但仍是同一个 bot 时，
         # 两个条目会同时 getUpdates → 双方 409、后启动的静默收不到消息。
-        # 注册表里的顺序即优先级：先出现者保留，后来者告警丢弃。
+        # R3137：primary 先处理（与桥 R3127 同口径），其余按注册表顺序保留。
         tid = tok.split(":", 1)[0].strip()
         if tid.isdigit():
             if tid in seen_bid and seen_bid[tid] != bid:
