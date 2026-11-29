@@ -104,7 +104,16 @@ class ReleaseStore:
             timeout=60,
             check=False,
         )
-        return data if isinstance(data, dict) else None
+        if not isinstance(data, dict):
+            return None
+        # R3073: `gh api --check=false` prints the HTTP error body on stdout for
+        # a 404 (`{"message":"Not Found",...}`), which is a truthy dict but not a
+        # release. Treating it as one made release_id() raise KeyError('id')
+        # before ensure_release() could create the tag (operator-visible:
+        # "could not list previous generations: 'id'" / "publish failed ('id')").
+        if not isinstance(data.get("id"), int):
+            return None
+        return data
 
     def release_id(self) -> int | None:
         if self._release_id is not None:

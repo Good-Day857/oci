@@ -18,10 +18,12 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(SCRIPTS))
 
+from snapshot import store  # noqa: E402
 from snapshot.manifest import Manifest, manifest_asset_name  # noqa: E402
 
 CLI = SCRIPTS / "snapshotctl.py"
@@ -618,6 +620,29 @@ class LegacyCompatibilityTest(unittest.TestCase):
         restored = self.targets / "legacy-alpha"
         self.assertEqual((restored / "file.txt").read_text(), "legacy target\n")
         self.assertTrue((restored / ".git").is_dir())
+
+
+class ReleaseStoreProbeTest(unittest.TestCase):
+    """R3073: a missing release must be created, not crash with KeyError('id').
+
+    `gh api --check=false` prints the 404 body on stdout; the old code treated
+    that error dict as a release and `int(data["id"])` raised. The operator saw
+    `could not list previous generations: 'id'` / `publish failed ('id')` and
+    the immutable generation was never written.
+    """
+
+    class _Cfg:
+        repo = "owner/repo"
+        tag = "env"
+
+    def test_not_found_body_is_not_a_release(self) -> None:
+        body = {"message": "Not Found", "documentation_url": "https://x", "status": "404"}
+        with mock.patch.object(store, "gh_json", return_value=body):
+            self.assertIsNone(store.ReleaseStore(self._Cfg()).release_id())
+
+    def test_release_with_id_is_used(self) -> None:
+        with mock.patch.object(store, "gh_json", return_value={"id": 123, "tag_name": "env"}):
+            self.assertEqual(store.ReleaseStore(self._Cfg()).release_id(), 123)
 
 
 if __name__ == "__main__":
