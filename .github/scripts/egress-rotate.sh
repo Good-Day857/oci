@@ -145,6 +145,15 @@ while IFS=$'\t' read -r kind target source; do
   esac
 
   [ "$up" = "$CUR_UP" ] && continue
+  # R3152: select-proxy.sh omits direct while the durable whole-direct
+  # edge-block marker is active, but candidates.tsv may already contain direct
+  # (marker written later in this run by egress-watch, or by an earlier run
+  # after selection). A hot switch must not move back onto the blocked ASN:
+  # that probe burns a free message and the next real turn gets 403/1034 again.
+  if [ "$kind" = "direct" ] && egress_direct_edge_blocked; then
+    echo "rotate: skip direct (edge-block marker active: $(jq -r '.reason // "?"' "$EGRESS_DIRECT_BLOCK" 2>/dev/null) until=$(jq -r '.until // 0' "$EGRESS_DIRECT_BLOCK" 2>/dev/null))"
+    continue
+  fi
   # R2546: never re-probe an IP that already answered quota earlier in this run.
   if [ "$REASON" = "quota" ] && quota_blocked "$key"; then
     echo "rotate: skip quota-limited $key (already tried this run)"
