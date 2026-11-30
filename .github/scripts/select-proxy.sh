@@ -373,6 +373,14 @@ while [ "$i" -lt "${#KIND[@]}" ] && [ -z "$SELECTED_KIND" ]; do
           stable_egress=$(cat "$EGRESS_STATE_DIR/stable-select.$$")
           rm -f "$EGRESS_STATE_DIR/stable-select.$$"
         fi
+        # R3161（D8）：relay/http 的稳定出口等于 runner 直连 IP 时，切过去并没有
+        # 换出口；watcher 的启动复测会判成 silent direct 并立即停轮。选择阶段
+        # 直接跳过，继续扫下一个候选，不能把已知会被拒绝的路径写进状态。
+        if { [ "$kind" = "relay" ] || [ "$kind" = "http" ]; } \
+           && egress_exit_equals_direct "$stable_egress" "${DIRECT_IP:-}"; then
+          log "candidate $kind $target preflight 200 but egress=$stable_egress equals the runner direct IP; skipping: switching cannot provide a fresh exit (watcher would classify it as silent direct)"
+          continue
+        fi
         # R3154 (operator: "黑名单是基于出口的吗？"): the entry key check above
         # runs before the probe and cannot see an exit shared with another relay
         # or reused under a rotating entry. Now that the stable exit is known,

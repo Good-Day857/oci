@@ -244,6 +244,14 @@ while IFS=$'\t' read -r kind target source; do
       stable_egress=$(cat "$EGRESS_STATE_DIR/stable-rotate.$$")
       rm -f "$EGRESS_STATE_DIR/stable-rotate.$$"
     fi
+    # R3161（D8）：relay/http 的稳定出口等于 runner 直连 IP 时，热切换并没有换
+    # 出口；watcher 的启动复测会判成 silent direct 并停轮。跳过它继续扫下一个。
+    if { [ "$kind" = "relay" ] || [ "$kind" = "http" ]; } \
+       && egress_exit_equals_direct "$stable_egress" "$DIRECT_IP"; then
+      echo "rotate: candidate $kind $target preflight 200 but egress=$stable_egress equals the runner direct IP; skipping: hot switch would not change the exit (watcher would stop as silent direct)"
+      other_fails=$((other_fails + 1))
+      continue
+    fi
     # R3154: apply the exit-scoped blacklist before committing the switch.
     # Covers a relay whose entry key is clean but whose observed exit (or IPv6
     # prefix) was blacklisted through another candidate.

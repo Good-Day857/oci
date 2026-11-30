@@ -349,6 +349,17 @@ except Exception:
   fi
 }
 
+# R3161（D8）：relay/http 的稳定出口若等于 runner 自己的直连 IP，切过去并不能
+# 换到新的额度桶；egress-watch.sh 的启动/运行中复测会把它判成 silent direct 并
+# 立即停轮。选择与热切换都必须在提交前跳过该候选，不能把已知会被复测拒绝的
+# 路径写进状态。unknown/空值不构成“相同”证据，仍交给 watcher 实测。
+egress_exit_equals_direct() {
+  local egress="$1" direct="$2"
+  [ -n "$egress" ] && [ -n "$direct" ] || return 1
+  [ "$egress" != "unknown" ] && [ "$direct" != "unknown" ] || return 1
+  [ "$egress" = "$direct" ]
+}
+
 # egress_bl_has_egress <observed-egress-ip>
 egress_bl_has_egress() {
   local key
