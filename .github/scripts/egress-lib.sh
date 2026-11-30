@@ -467,10 +467,16 @@ egress_trace_direct() {
 # 该稳定 IP 写入状态。退出码 0 + stdout=稳定 IP；1=不可达或 IP 轮换。
 # 观测序列放在 EGRESS_TRACE_SEEN（调用方不要用 $(...) 包裹，否则丢失）。
 EGRESS_TRACE_SEEN=""
-# 把逗号分隔的观测序列归并：只有一个唯一 IP 才算稳定。
+# 把逗号分隔的观测序列归并：所有样本都必须可达，且只有一个唯一 IP 才算稳定。
+# R3141（D8）：旧实现先过滤 `unreachable`，7/8 个 CONNECT 失败、只有 1 个样本
+# 返回 IP 时仍判稳定；selector 会接受一个实际几乎不可用的 relay，真实回合连续
+# transport 失败后停轮。任一 `unreachable` 都必须失败（由调用方归因为 transport）。
 egress_trace_stable_from() {
   local vals="$1" uniq
-  uniq=$(printf '%s\n' "$vals" | tr ',' '\n' | grep -v '^unreachable$' | grep -v '^$' | sort -u)
+  case ",$vals," in
+    *,unreachable,*) return 1 ;;
+  esac
+  uniq=$(printf '%s\n' "$vals" | tr ',' '\n' | grep -v '^$' | sort -u)
   [ -n "$uniq" ] || return 1
   [ "$(printf '%s\n' "$uniq" | wc -l)" -eq 1 ] || return 1
   printf '%s\n' "$uniq"

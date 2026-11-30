@@ -228,15 +228,21 @@ mkdir -p "$TD/trace"
 cat > "$TD/trace/server.py" <<'PY'
 import http.server, itertools, sys, threading
 ips = itertools.cycle(["198.51.100.1", "203.0.113.2"])
+flaky = 0
 lock = threading.Lock()
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        global flaky
         if self.path.startswith("/stable"):
             ip = "198.51.100.1"
+        elif self.path.startswith("/flaky"):
+            with lock:
+                flaky += 1
+                ip = "198.51.100.1" if flaky == 1 else ""
         else:
             with lock:
                 ip = next(ips)
-        body = ("ip=" + ip + "\n").encode()
+        body = (("ip=" + ip + "\n") if ip else "no-ip\n").encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/plain")
         self.send_header("Content-Length", str(len(body)))
@@ -261,6 +267,37 @@ STABLE_OUT=$(EGRESS_TRACE_URL="http://127.0.0.1:$TRACE_PORT/stable" \
   bash "$HERE/egress-preflight-path.sh" relay "127.0.0.1:$TRACE_PORT" 2 2>/dev/null || true)
 [ "$STABLE_OUT" = $'200\tpath_ok' ]
 ck "R3132: 稳定出口预检仍报告 path_ok" $?
+
+# R3141 (D8): 8 个并行 trace 中只有 1 个可达时，旧实现先过滤 unreachable，
+# 把唯一 IP 判成稳定；selector 因此接受一个 7/8 连接失败的 relay，真实回合
+# 连续 transport 失败后停轮。所有样本必须可达且同一 IP 才算稳定。
+STABLE_FROM=$(HOME="$TD/home" EGRESS_STATE_DIR="$TD" \
+  bash -c '. "$1"; egress_trace_stable_from "198.51.100.1,198.51.100.1"' _ "$LIB")
+[ "$STABLE_FROM" = "198.51.100.1" ]
+ck "R3141: 全部可达且同一 IP 才算稳定" $?
+if HOME="$TD/home" EGRESS_STATE_DIR="$TD" bash -c \
+  '. "$1"; egress_trace_stable_from "198.51.100.1,unreachable,unreachable,unreachable,unreachable,unreachable,unreachable,unreachable"' \
+  _ "$LIB" >/dev/null 2>&1; then
+  ck "R3141: 1/8 可达不得判稳定" 1
+else
+  ck "R3141: 1/8 可达不得判稳定" 0
+fi
+if HOME="$TD/home" EGRESS_STATE_DIR="$TD" bash -c \
+  '. "$1"; egress_trace_stable_from "unreachable,unreachable"' _ "$LIB" >/dev/null 2>&1; then
+  ck "R3141: 全部不可达不得判稳定" 1
+else
+  ck "R3141: 全部不可达不得判稳定" 0
+fi
+if HOME="$TD/home" EGRESS_STATE_DIR="$TD" bash -c \
+  '. "$1"; egress_trace_stable_from "198.51.100.1,203.0.113.2"' _ "$LIB" >/dev/null 2>&1; then
+  ck "R3141: 轮换 IP 仍不得判稳定" 1
+else
+  ck "R3141: 轮换 IP 仍不得判稳定" 0
+fi
+FLAKY_OUT=$(EGRESS_TRACE_URL="http://127.0.0.1:$TRACE_PORT/flaky" \
+  bash "$HERE/egress-preflight-path.sh" relay "127.0.0.1:$TRACE_PORT" 2 2>/dev/null || true)
+[ "$FLAKY_OUT" = $'000\ttransport' ]
+ck "R3141: 1/8 可达的 relay 预检报告 transport（不是 path_ok）" $?
 kill "$TRACE_PID" 2>/dev/null || true
 wait "$TRACE_PID" 2>/dev/null || true
 
