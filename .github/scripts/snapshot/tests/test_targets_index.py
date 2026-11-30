@@ -379,6 +379,46 @@ class SlimModeGitStateTest(unittest.TestCase):
             "worktree",
         )
 
+    def test_commit_only_on_other_remote_forces_full_mode_and_survives_restore(self) -> None:
+        """R3159（D6）：slim 只从记录的 origin 取对象，upstream 可达不算数。"""
+        upstream = self.root / "upstream.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(upstream)], check=True)
+        subprocess.run(
+            ["git", "-C", str(upstream), "symbolic-ref", "HEAD", "refs/heads/main"],
+            check=True,
+        )
+        seed = self.root / "upstream-seed"
+        seed.mkdir()
+        git(seed, "init", "-q")
+        git(seed, "checkout", "-q", "-b", "main")
+        (seed / "upstream.txt").write_text("upstream\n", encoding="utf-8")
+        git(seed, "add", "upstream.txt")
+        git(seed, "commit", "-q", "-m", "upstream-only")
+        upstream_commit = git_text(seed, "rev-parse", "HEAD")
+        git(seed, "remote", "add", "origin", str(upstream))
+        git(seed, "push", "-q", "-u", "origin", "main")
+
+        git(self.repo, "remote", "add", "upstream", str(upstream))
+        git(self.repo, "fetch", "-q", "upstream")
+        git(self.repo, "checkout", "-q", "-B", "main", "upstream/main")
+        self.assertEqual(git_text(self.repo, "rev-parse", "HEAD"), upstream_commit)
+
+        entry = index_targets(self.cfg)["snapshots"][0]
+        self.assertEqual(
+            entry["mode"],
+            "dirtar",
+            "upstream 可达不等于 origin 可达；slim 恢复会取不到该 commit",
+        )
+
+        self._capture_and_restore(index_targets(self.cfg))
+        restored = self.targets / "demo"
+        self.assertEqual(git_text(restored, "rev-parse", "HEAD"), upstream_commit)
+        self.assertEqual(
+            git(restored, "show", "-s", "--format=%s", "HEAD").stdout.strip(),
+            "upstream-only",
+            "恢复后必须保留 upstream-only 的真实提交，不能落合成 fallback",
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -102,6 +102,13 @@ ck "R3150 slim 丢失本地 refs 状态必须回退全量" \
      && grep -Fq 'def test_local_tag_and_stash_force_full_mode_and_survive_restore' "$HERE/snapshot/tests/test_targets_index.py" \
      && grep -Fq 'def test_refresh_rechecks_local_branch_before_pack' "$HERE/snapshot/tests/test_targets_index.py" \
      && echo 1 || echo 0)"
+# R3159（D6）：`git branch -r --contains` 同时列出 upstream 等其它 remote；
+# slim 恢复只从记录的 origin 取对象。commit 仅 upstream 可达时旧判据误选
+# slim，恢复落合成提交、真实历史被替换。锁 origin 过滤与端到端夹具。
+ck "R3159 slim 可达性必须只认 origin" \
+  "$(grep -Fq 'line.strip().startswith("origin/")' "$HERE/snapshot/targets_index.py" \
+     && grep -Fq 'def test_commit_only_on_other_remote_forces_full_mode_and_survives_restore' "$HERE/snapshot/tests/test_targets_index.py" \
+     && echo 1 || echo 0)"
 # R3009（D6）：旧 slim 包 carry 判据此前只比工作树 fp，commit 变不可达时
 # 恢复落本地 fallback。行为测试 + 两处生产本体必须一起钉住。
 ck "R3009 slim 包可达性行为/生产本体仍在（门禁自保护）" \

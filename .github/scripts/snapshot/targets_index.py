@@ -230,11 +230,23 @@ def _slim_loses_git_state(repo_dir: Path, nested: list[dict[str, str]]) -> bool:
 
 
 def _commit_on_remote(repo_dir: Path, commit: str) -> bool:
+    """True when ``origin`` (the only remote slim restore fetches) has the commit.
+
+    R3159（D6）：`git branch -r --contains` also lists `upstream` and any other
+    remote.  A commit reachable only from a non-origin remote made the target
+    look slim-safe, but `_rebuild_slim()` fetches from the recorded origin URL
+    and fell back to a synthetic local commit, silently replacing the real
+    history.  Only origin's remote-tracking refs prove restore can fetch it.
+    """
     if not commit:
         return False
     proc = git(repo_dir, "branch", "-r", "--contains", commit, timeout=30)
     text = (proc.stdout or b"").decode("utf-8", "replace")
-    return bool(text.strip())
+    return any(
+        line.strip().startswith("origin/")
+        for line in text.splitlines()
+        if line.strip()
+    )
 
 
 def _nested_repos(repo_dir: Path) -> list[dict[str, str]]:
