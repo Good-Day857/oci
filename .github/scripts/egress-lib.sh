@@ -159,6 +159,43 @@ egress_append_relay_candidates() {
     | while IFS= read -r hp; do printf 'relay\t%s\tproxy-list\n' "$hp"; done >> "$out"
 }
 
+# R3149 (operator: "修改出口候选队列为乱序"): shuffle the candidate queue so
+# consecutive runs do not probe the same relay list head. candidates.tsv is
+# written once and reused by the in-run hot switch, so the shuffled order also
+# decides which fallback exit a hot switch tries next. direct stays at the
+# front: R2582 established that a fresh runner IP is the best first bucket and
+# putting shared relays first reproduces "path 200, real turn 429". Set
+# EGRESS_CANDIDATE_SHUFFLE=0 only for diagnostics/fixtures that assert order.
+egress_shuffle_lines() {
+  if command -v shuf >/dev/null 2>&1; then
+    if [ -n "${EGRESS_SHUFFLE_RANDOM_SOURCE:-}" ]; then
+      shuf --random-source="$EGRESS_SHUFFLE_RANDOM_SOURCE"
+    else
+      shuf
+    fi
+    return 0
+  fi
+  # Portable fallback for hosts without coreutils shuf. srand() without an
+  # argument seeds from the current time; this path is diagnostic only.
+  awk 'BEGIN { srand() } { printf "%.17g\t%s\n", rand(), $0 }' \
+    | LC_ALL=C sort -n -k1,1 \
+    | cut -f2-
+}
+
+# egress_shuffle_candidates_file <candidates.tsv>
+egress_shuffle_candidates_file() {
+  local file="$1" direct="" tmp
+  [ -s "$file" ] || return 0
+  [ "${EGRESS_CANDIDATE_SHUFFLE:-1}" = "0" ] && return 0
+  direct=$(grep -m1 '^direct' "$file" 2>/dev/null || true)
+  tmp="$file.shuffle.$$"
+  {
+    [ -n "$direct" ] && printf '%s\n' "$direct"
+    grep -v '^direct' "$file" 2>/dev/null | egress_shuffle_lines || true
+  } > "$tmp" || { rm -f "$tmp"; return 1; }
+  mv -f "$tmp" "$file"
+}
+
 egress_now() { date +%s; }
 egress_iso() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 

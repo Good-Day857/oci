@@ -35,9 +35,9 @@
 #
 # Outputs:
 #   $RUNNER_TEMP/egress/upstream        direct | relay:ip:port | http:host:port
-#   $RUNNER_TEMP/egress/candidates.tsv  ordered candidates (diagnostics only;
-#                                       direct + relays from EGRESS_RELAY_URL;
-#                                       public HTTP only with
+#   $RUNNER_TEMP/egress/candidates.tsv  shuffled relay tail, direct first
+#                                       (diagnostics only; direct + relays from
+#                                       EGRESS_RELAY_URL; public HTTP only with
 #                                       EGRESS_ALLOW_PUBLIC_HTTP=1)
 #   $RUNNER_TEMP/exit-proxy.env         HTTP_PROXY=http://127.0.0.1:8089
 #   $HOME/.config/opencode/exit-proxy.json
@@ -67,8 +67,8 @@ egress_usage_prune
 egress_usage_seed_previous
 
 # R2562 (operator): probe until a 200 is found. SELECT_MAX=0 means no cap;
-# SELECT_BUDGET=0 means no wall-clock cap. Keep the ordered candidate list and
-# stop immediately on the first real preflight success. A 200 from zengate is
+# SELECT_BUDGET=0 means no wall-clock cap. Keep the candidate list and stop
+# immediately on the first real preflight success. A 200 from zengate is
 # still re-checked for egress stickiness below, because some relays rotate the
 # egress IP on every CONNECT (the operator-reported "200 then 429").
 SELECT_BUDGET="${EGRESS_SELECT_BUDGET:-0}"
@@ -133,7 +133,8 @@ fi
 # not be up yet when selection starts.
 if curl -fsSL --noproxy '*' --retry 3 --retry-delay 2 --max-time 90 \
      "$EGRESS_RELAY_URL" -o "$EGRESS_STATE_DIR/relays.txt"; then
-  # List order matters (reputation/country ordering); keep the head, dedupe.
+  # Keep the curated head, then shuffle it below (R3149): source order no
+  # longer decides which relay each run probes first.
   egress_append_relay_candidates "$EGRESS_STATE_DIR/relays.txt" "$EGRESS_CANDIDATES_FILE" 220
   log "relay candidates: $(grep -c '^relay' "$EGRESS_CANDIDATES_FILE" || true) from $EGRESS_RELAY_URL"
 else
@@ -171,7 +172,12 @@ fi
 # Deduplicate while preserving order.
 awk -F'\t' '!seen[$1 FS $2]++' "$EGRESS_CANDIDATES_FILE" > "$EGRESS_CANDIDATES_FILE.tmp" \
   && mv "$EGRESS_CANDIDATES_FILE.tmp" "$EGRESS_CANDIDATES_FILE"
-log "candidates: $(wc -l < "$EGRESS_CANDIDATES_FILE")"
+# R3149 (operator: "修改出口候选队列为乱序"): randomize the relay tail so every
+# run starts its fallback scan at a different entry. direct remains #1 (R2582);
+# the fresh/used partition below is stable and keeps this shuffled order inside
+# each group.
+egress_shuffle_candidates_file "$EGRESS_CANDIDATES_FILE"
+log "candidates: $(wc -l < "$EGRESS_CANDIDATES_FILE") (relay tail shuffled; direct first)"
 
 # ---- order fresh candidates before recently used ones ---------------------
 # R2565 (operator priority): the old code promoted the previous run's relay to
@@ -190,8 +196,9 @@ SELECTED_KIND=""; SELECTED_TARGET=""; SELECTED_SOURCE=""; SELECTED_UP=""; SELECT
 # the "200 then 429" cluster).
 DIRECT_SHORT_RETRY_DONE=0
 EGRESS_SHORT_RETRY_MAX="${EGRESS_SHORT_RETRY_MAX:-300}"
-# Snapshot the ordered list, then probe small batches in parallel. We still pick
-# the earliest candidate in list order that succeeds, so priority is unchanged.
+# Snapshot the shuffled list, then probe small batches in parallel. We still pick
+# the earliest candidate in that order that succeeds, so the shuffle decides
+# priority for this run.
 mapfile -t CAND_LINES < "$EGRESS_CANDIDATES_FILE"
 KIND=(); TARGET=(); SOURCE=(); PREUSED=()
 for line in "${CAND_LINES[@]}"; do
@@ -495,7 +502,7 @@ while [ "$i" -lt "${#KIND[@]}" ] && [ -z "$SELECTED_KIND" ]; do
       wait_s="$ra"; [ "$wait_s" -gt 20 ] && wait_s=20
       log "candidate direct short quota code=$code retry_after=${ra}s (<= ${EGRESS_SHORT_RETRY_MAX}s); retrying once in ${wait_s}s instead of blacklisting for ${ttl}s"
       sleep "$wait_s"
-      # Put the retry immediately next in line; the rest of the ordered list is
+      # Put the retry immediately next in line; the rest of the shuffled list is
       # untouched.
       KIND=("${KIND[@]:0:i}" "$kind" "${KIND[@]:i}")
       TARGET=("${TARGET[@]:0:i}" "$target" "${TARGET[@]:i}")

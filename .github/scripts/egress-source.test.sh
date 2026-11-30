@@ -31,6 +31,10 @@ grep -qF -- "--noproxy '*'" "$SEL"
 ck "select-proxy: 公共列表直连抓取（不经过本地 CONNECT 代理）" $?
 grep -qF 'egress_append_relay_candidates "$EGRESS_STATE_DIR/relays.txt" "$EGRESS_CANDIDATES_FILE"' "$SEL"
 ck "select-proxy: 解析结果写入 candidates.tsv" $?
+grep -qF 'egress_shuffle_candidates_file "$EGRESS_CANDIDATES_FILE"' "$SEL"
+ck "select-proxy: 候选队列乱序已接入" $?
+grep -qF "EGRESS_CANDIDATE_SHUFFLE: \${{ vars.EGRESS_CANDIDATE_SHUFFLE || '1' }}" "$WF"
+ck "workflow: 候选队列乱序默认开启，可被仓库变量关闭" $?
 grep -qF 'done < "$EGRESS_CANDIDATES_FILE"' "$ROT"
 ck "egress-rotate: 热切换消费同一份 candidates.tsv" $?
 grep -qF 'egress-source.test.sh' "$WF"
@@ -72,6 +76,33 @@ ck "egress_append_relay_candidates: 可执行" $?
 expect=$(printf 'relay\t1.2.3.4:443\tproxy-list\nrelay\t5.6.7.8:8443\tproxy-list\nrelay\t9.10.11.12:2053\tproxy-list')
 actual=$(cat "$TD/candidates.tsv")
 [ "$actual" = "$expect" ]; ck "parse: 去 #CC/CRLF/空格、去重、丢弃非法行" $?
+
+# R3149 (operator: "修改出口候选队列为乱序"): the queue is shuffled in place.
+# direct stays #1 (R2582); every relay is preserved; a fixed random source
+# keeps the assertion deterministic instead of relying on chance.
+TD_SH="$TD/shuffle"
+mkdir -p "$TD_SH"
+{
+  printf 'relay\t10.0.0.1:443\tproxy-list\n'
+  printf 'direct\t-\tdirect\n'
+  for i in $(seq 2 41); do printf 'relay\t10.0.0.%s:443\tproxy-list\n' "$i"; done
+} > "$TD_SH/candidates.tsv"
+cp "$TD_SH/candidates.tsv" "$TD_SH/orig.tsv"
+printf '0123456789%.0s' $(seq 1 256) > "$TD_SH/rand"
+EGRESS_SHUFFLE_RANDOM_SOURCE="$TD_SH/rand" HOME="$TD/home" EGRESS_STATE_DIR="$TD_SH" \
+  bash -c '. "$1"; egress_shuffle_candidates_file "$2"' _ "$LIB" "$TD_SH/candidates.tsv"
+ck "R3149: egress_shuffle_candidates_file 可执行" $?
+[ "$(head -1 "$TD_SH/candidates.tsv")" = $'direct\t-\tdirect' ]
+ck "R3149: 乱序后 direct 仍在 #1" $?
+[ "$(grep -v '^direct' "$TD_SH/candidates.tsv" | sort)" = "$(grep -v '^direct' "$TD_SH/orig.tsv" | sort)" ]
+ck "R3149: 乱序保留全部候选（不丢行/不重复）" $?
+[ "$(grep -v '^direct' "$TD_SH/candidates.tsv")" != "$(grep -v '^direct' "$TD_SH/orig.tsv")" ]
+ck "R3149: relay 尾部顺序确实改变" $?
+cp "$TD_SH/orig.tsv" "$TD_SH/candidates.tsv"
+EGRESS_CANDIDATE_SHUFFLE=0 HOME="$TD/home" EGRESS_STATE_DIR="$TD_SH" \
+  bash -c '. "$1"; egress_shuffle_candidates_file "$2"' _ "$LIB" "$TD_SH/candidates.tsv"
+cmp -s "$TD_SH/orig.tsv" "$TD_SH/candidates.tsv"
+ck "R3149: EGRESS_CANDIDATE_SHUFFLE=0 保留原顺序（诊断/夹具）" $?
 
 # 3) R2897: the shell must use the SAME priority as the bridge's
 #    effectiveRelaySource(): menu preference > repo variable > default.
