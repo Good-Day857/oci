@@ -72,11 +72,21 @@ if [ -s "$PREV_EXIT" ]; then
 fi
 NEW_UP=$(jq -r '.upstream // empty' "$HOME/.config/opencode/exit-proxy.json" 2>/dev/null || true)
 NEW_EG=$(jq -r '.egress_ip // empty' "$HOME/.config/opencode/exit-proxy.json" 2>/dev/null || true)
+# R3153（D9）：`unknown` 是选路在无法探测出口 IP 时写的占位符，不是出口身份
+# （select-proxy.sh / egress-rotate.sh 的 path preflight 分支都会写它）。
+# 只有两侧都是真实 IP 且不同才证明换过出口；任一侧未知都不能开启额度尾恢复，
+# 否则同一出口上的 pre-boot 429 会被立即重试，下一回合再吃一次 429。
+egress_ip_known() {
+  case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
+    ''|unknown) return 1 ;;
+    *) return 0 ;;
+  esac
+}
 EGRESS_CHANGED=0
 if [ -n "$PREV_UP" ]; then
   if [ "$PREV_UP" != "$NEW_UP" ]; then
     EGRESS_CHANGED=1
-  elif [ -n "$PREV_EG" ] && [ -n "$NEW_EG" ] && [ "$PREV_EG" != "$NEW_EG" ]; then
+  elif egress_ip_known "$PREV_EG" && egress_ip_known "$NEW_EG" && [ "$PREV_EG" != "$NEW_EG" ]; then
     EGRESS_CHANGED=1
   fi
 fi
