@@ -268,6 +268,69 @@ class SlimModeGitStateTest(unittest.TestCase):
             "refresh 回退全量后，恢复出的暂存版本不得被 HEAD 覆盖",
         )
 
+    def test_local_branch_forces_full_mode_and_survives_restore(self) -> None:
+        """R3150（D6）：slim 重建只取当前分支，本地分支/提交不得丢失。"""
+        git(self.repo, "checkout", "-q", "-b", "keep-local")
+        (self.repo / "local.txt").write_text("local\n", encoding="utf-8")
+        git(self.repo, "add", "local.txt")
+        git(self.repo, "commit", "-q", "-m", "local-only")
+        local_commit = git_text(self.repo, "rev-parse", "HEAD")
+        git(self.repo, "checkout", "-q", "main")
+
+        entry = index_targets(self.cfg)["snapshots"][0]
+        self.assertEqual(
+            entry["mode"],
+            "dirtar",
+            "本地分支只存在于 .git，slim 包必须回退全量",
+        )
+
+        self._capture_and_restore(index_targets(self.cfg))
+        restored = self.targets / "demo"
+        self.assertEqual(
+            git(restored, "rev-parse", "keep-local").stdout.strip(),
+            local_commit,
+            "恢复后本地分支的提交不得丢失",
+        )
+        self.assertEqual(
+            git(restored, "show", "keep-local:local.txt").stdout,
+            "local\n",
+        )
+
+    def test_local_tag_and_stash_force_full_mode_and_survive_restore(self) -> None:
+        """R3150（D6）：tag/stash 与本地分支同属 slim 无法重建的 .git 状态。"""
+        git(self.repo, "tag", "keep-tag")
+        (self.repo / "f.txt").write_text("stashed\n", encoding="utf-8")
+        git(self.repo, "stash", "push", "-q", "-m", "keep-stash")
+
+        entry = index_targets(self.cfg)["snapshots"][0]
+        self.assertEqual(entry["mode"], "dirtar", "本地 tag/stash 必须回退全量")
+
+        self._capture_and_restore(index_targets(self.cfg))
+        restored = self.targets / "demo"
+        self.assertEqual(git(restored, "tag", "--list", "keep-tag").stdout.strip(), "keep-tag")
+        self.assertIn("keep-stash", git(restored, "stash", "list").stdout)
+        self.assertEqual(git(restored, "show", "refs/stash:f.txt").stdout, "stashed\n")
+
+    def test_refresh_rechecks_local_branch_before_pack(self) -> None:
+        """R3150（D6）：index 到 pack 之间新增本地分支也必须回退全量。"""
+        entry = index_targets(self.cfg)["snapshots"][0]
+        self.assertEqual(entry["mode"], "dirtar-slim", "干净工作树应先走 slim")
+
+        git(self.repo, "branch", "keep-local")
+        refreshed = refresh_fingerprints(self.cfg)
+        self.assertEqual(
+            refreshed["snapshots"][0]["mode"],
+            "dirtar",
+            "pre-pack refresh 必须重新检查本地 refs，不能沿用旧 slim 模式",
+        )
+
+        self._capture_and_restore(refreshed)
+        restored = self.targets / "demo"
+        self.assertEqual(
+            git(restored, "branch", "--list", "keep-local").stdout.strip(),
+            "keep-local",
+        )
+
     def test_linked_worktree_forces_full_mode_and_survives_restore(self) -> None:
         nested_origin = self.root / "nested.git"
         subprocess.run(["git", "init", "-q", "--bare", str(nested_origin)], check=True)

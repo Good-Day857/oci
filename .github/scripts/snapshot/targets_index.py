@@ -183,6 +183,35 @@ def _has_linked_worktree(repo_dir: Path) -> bool:
     return False
 
 
+# R3150（D6）：dirtar-slim 只从 origin 重建当前分支；本地分支/tag/stash/notes
+# 只存在 .git，必须回退全量，否则恢复后静默丢失。
+def _has_local_refs(repo_dir: Path) -> bool:
+    """True when ``.git`` holds refs beyond the current branch/remote-tracking.
+
+    ``dirtar-slim`` reconstructs only the current branch from origin; local
+    branches, tags, stashes and notes would silently disappear.  Treat any
+    such ref as state the slim archive cannot carry, so those repositories
+    fall back to the full ``dirtar`` representation.
+    """
+    branch = git_text(repo_dir, "symbolic-ref", "--short", "HEAD", timeout=15)
+    if not branch:
+        # Detached HEAD also has no branch to fetch back; keep .git.
+        return True
+    proc = git(repo_dir, "for-each-ref", "--format=%(refname)", timeout=30)
+    if proc.returncode != 0:
+        # Cannot prove the slim archive is complete; fail closed.
+        return True
+    current = f"refs/heads/{branch}"
+    for raw in (proc.stdout or b"").splitlines():
+        ref = raw.decode("utf-8", "replace").strip()
+        if not ref or ref.startswith("refs/remotes/"):
+            continue
+        if ref == current:
+            continue
+        return True
+    return False
+
+
 def _slim_loses_git_state(repo_dir: Path, nested: list[dict[str, str]]) -> bool:
     """True when the slim archive would drop state the worktree still needs."""
     if _has_linked_worktree(repo_dir):
@@ -191,7 +220,13 @@ def _slim_loses_git_state(repo_dir: Path, nested: list[dict[str, str]]) -> bool:
         return True
     if _has_staged_changes(repo_dir):
         return True
-    return any(_has_staged_changes(repo_dir / str(n["dir"])) for n in nested)
+    if _has_local_refs(repo_dir):
+        return True
+    return any(
+        _has_staged_changes(repo_dir / str(n["dir"]))
+        or _has_local_refs(repo_dir / str(n["dir"]))
+        for n in nested
+    )
 
 
 def _commit_on_remote(repo_dir: Path, commit: str) -> bool:

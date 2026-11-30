@@ -91,6 +91,17 @@ ck "R3139 全量目标暂存 index 变化必须重打包 targets" \
      && grep -Fq 'entry["index"] = index_digest(cfg.targets_dir / str(entry.get("dir") or ""))' "$HERE/snapshotctl.py" \
      && grep -Fq 'def test_full_target_staged_index_change_forces_targets_repack' "$HERE/snapshot/tests/test_snapshot.py" \
      && echo 1 || echo 0)"
+# R3150（D6）：slim 只从 origin 重建当前分支；本地分支/tag/stash/notes 只在
+# .git，旧判据只查暂存/冲突/linked worktree，恢复后这些 refs 静默丢失。
+# 锁回退判据、嵌套检查与三条端到端夹具。
+ck "R3150 slim 丢失本地 refs 状态必须回退全量" \
+  "$(grep -Fq 'def _has_local_refs(repo_dir: Path) -> bool:' "$HERE/snapshot/targets_index.py" \
+     && grep -Fq 'if _has_local_refs(repo_dir):' "$HERE/snapshot/targets_index.py" \
+     && grep -Fq 'or _has_local_refs(repo_dir / str(n["dir"]))' "$HERE/snapshot/targets_index.py" \
+     && grep -Fq 'def test_local_branch_forces_full_mode_and_survives_restore' "$HERE/snapshot/tests/test_targets_index.py" \
+     && grep -Fq 'def test_local_tag_and_stash_force_full_mode_and_survive_restore' "$HERE/snapshot/tests/test_targets_index.py" \
+     && grep -Fq 'def test_refresh_rechecks_local_branch_before_pack' "$HERE/snapshot/tests/test_targets_index.py" \
+     && echo 1 || echo 0)"
 # R3009（D6）：旧 slim 包 carry 判据此前只比工作树 fp，commit 变不可达时
 # 恢复落本地 fallback。行为测试 + 两处生产本体必须一起钉住。
 ck "R3009 slim 包可达性行为/生产本体仍在（门禁自保护）" \

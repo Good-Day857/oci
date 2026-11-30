@@ -175,10 +175,12 @@ packing so a file appended during env-sync is represented by the archive.
 
 `save-workspace-snapshots.sh` indexes every target workspace with a `.git`:
 
-* `dirtar-slim` — the commit is reachable from `origin`; `.git` is omitted and
-  rebuilt by fetching the commit/branch on restore.
-* `dirtar` — the commit is not reachable; the full `.git` is archived so
-  branches/history that cannot be fetched again are preserved.
+* `dirtar-slim` — the commit is reachable from `origin`, the worktree is clean,
+  and `.git` has no refs beyond the current branch/remote-tracking; `.git` is
+  omitted and rebuilt by fetching the commit/branch on restore.
+* `dirtar` — the commit is not reachable, or `.git` holds local branches/tags/
+  stashes/notes; the full `.git` is archived so history that cannot be fetched
+  again is preserved.
 
 A workspace is carried when its index fingerprint matches the previous
 generation and the previous targets objects still exist remotely. The fingerprint
