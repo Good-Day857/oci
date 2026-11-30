@@ -206,7 +206,15 @@ while IFS= read -r sid; do
                else ([ ($p.streak // 0), 1 ] | max)
                end),
             streakKnown: ($evstreak > 0 or ($p.streakKnown // false)),
-            first429At: ([ ($p.first429At // 0), $first ] | map(select(. > 0)) | min // 0),
+            # R3162（D9）：健康回合后插件已把 first429At 重置为新序列；写入器
+            # 不能再和上一序列的 PREV 取 min。证据的首个 429 晚于 PREV 的最后
+            # 一个 429，只可能是新序列，必须直接采用；否则多活跃会话按
+            # first429At 排序会选错会话（选到已恢复的那个），请求里的
+            # first429At 也会污染通知去重与 seed 首回合窗口。
+            first429At:
+              (if $first > ($p.last429At // 0) then $first
+               else ([ ($p.first429At // 0), $first ] | map(select(. > 0)) | min // 0)
+               end),
             last429At: ([ ($p.last429At // 0), $last ] | map(select(. > 0)) | max // 0),
             # R3142: fresh evidence with explicit identity fields is the
             # authority. R3112 resets userInitiated/continuation when a healthy
@@ -256,7 +264,12 @@ if [ "$PREV" != "{}" ] && [ "$EVID_JSON" != "{}" ]; then
           | select(($now - $last) <= $ttl)
           | {sid: $sid, entry: {
               streak: ([($p.streak // 1), 1] | max),
-              first429At: ([($p.first429At // 0), $first] | map(select(. > 0)) | min // 0),
+              # R3162（D9）：deferred 合并与主线同口径：证据的首个 429 晚于
+              # PREV 的最后 429 就是新序列，直接采用，不能与旧序列取 min。
+              first429At:
+                (if $first > ($p.last429At // 0) then $first
+                 else ([($p.first429At // 0), $first] | map(select(. > 0)) | min // 0)
+                 end),
               last429At: ([($p.last429At // 0), $last] | map(select(. > 0)) | max // 0),
               # R3142: a deferred candidate can outlive the sequence that made
               # it deferred. If the evidence carries explicit identity fields,
