@@ -159,17 +159,69 @@ egress_normalize_hostport() {
     | awk '!seen[$0]++' || true
 }
 
+# R3163（运营者：「全池均匀随机」）：从**全量**归一化候选池中均匀抽 N 条，
+# 而不是只取列表头部。GNU shuf -n 是无放回均匀抽样；没有 shuf 时退化为
+# 随机键排序（仅诊断）。n=0 表示不抽样、保留全池。
+egress_sample_lines() {
+  local n="${1:-0}"
+  case "$n" in ''|*[!0-9]*) n=0 ;; esac
+  if command -v shuf >/dev/null 2>&1; then
+    if [ -n "${EGRESS_SHUFFLE_RANDOM_SOURCE:-}" ]; then
+      if [ "$n" -gt 0 ]; then
+        shuf --random-source="$EGRESS_SHUFFLE_RANDOM_SOURCE" -n "$n"
+      else
+        shuf --random-source="$EGRESS_SHUFFLE_RANDOM_SOURCE"
+      fi
+    else
+      if [ "$n" -gt 0 ]; then
+        shuf -n "$n"
+      else
+        shuf
+      fi
+    fi
+    return 0
+  fi
+  if [ "$n" -gt 0 ]; then
+    awk 'BEGIN { srand() } { printf "%.17g\t%s\n", rand(), $0 }' \
+      | LC_ALL=C sort -n -k1,1 \
+      | cut -f2- \
+      | head -n "$n"
+  else
+    awk 'BEGIN { srand() } { printf "%.17g\t%s\n", rand(), $0 }' \
+      | LC_ALL=C sort -n -k1,1 \
+      | cut -f2-
+  fi
+}
+
 # egress_append_relay_candidates <raw-list> <candidates.tsv> [limit]
+# R3163: limit defaults to EGRESS_RELAY_SAMPLE_SIZE (220). Mode defaults to
+# full-random (uniform sample from the full normalized pool); mode=head keeps
+# the old curated-head behavior for diagnosis. 0 = all entries.
 egress_append_relay_candidates() {
-  local raw="$1" out="$2" limit="${3:-220}"
-  egress_normalize_hostport "$raw" | head -n "$limit" \
+  local raw="$1" out="$2" limit="${3:-${EGRESS_RELAY_SAMPLE_SIZE:-220}}"
+  local mode="${EGRESS_RELAY_SAMPLE_MODE:-full-random}"
+  case "$limit" in ''|*[!0-9]*) limit=220 ;; esac
+  case "$mode" in head|full-random) ;; *) mode=full-random ;; esac
+  if [ "$mode" = "head" ]; then
+    if [ "$limit" -gt 0 ]; then
+      egress_normalize_hostport "$raw" | head -n "$limit" \
+        | while IFS= read -r hp; do printf 'relay\t%s\tproxy-list\n' "$hp"; done >> "$out"
+    else
+      egress_normalize_hostport "$raw" \
+        | while IFS= read -r hp; do printf 'relay\t%s\tproxy-list\n' "$hp"; done >> "$out"
+    fi
+    return 0
+  fi
+  # full-random: sample uniformly from the entire normalized pool.
+  egress_normalize_hostport "$raw" | egress_sample_lines "$limit" \
     | while IFS= read -r hp; do printf 'relay\t%s\tproxy-list\n' "$hp"; done >> "$out"
 }
 
 # R3149 (operator: "修改出口候选队列为乱序"): shuffle the candidate queue so
-# consecutive runs do not probe the same relay list head. candidates.tsv is
-# written once and reused by the in-run hot switch, so the shuffled order also
-# decides which fallback exit a hot switch tries next. direct stays at the
+# consecutive runs do not probe the same relay list head. R3163 draws the relay
+# sample uniformly from the full normalized pool before this shuffle.
+# candidates.tsv is written once and reused by the in-run hot switch, so the
+# order also decides which fallback exit a hot switch tries next. direct stays at the
 # front: R2582 established that a fresh runner IP is the best first bucket and
 # putting shared relays first reproduces "path 200, real turn 429". Set
 # EGRESS_CANDIDATE_SHUFFLE=0 only for diagnostics/fixtures that assert order.

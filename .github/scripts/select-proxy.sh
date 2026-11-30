@@ -35,7 +35,7 @@
 #
 # Outputs:
 #   $RUNNER_TEMP/egress/upstream        direct | relay:ip:port | http:host:port
-#   $RUNNER_TEMP/egress/candidates.tsv  shuffled relay tail, direct first
+#   $RUNNER_TEMP/egress/candidates.tsv  uniformly sampled relay tail, direct first
 #                                       (diagnostics only; direct + relays from
 #                                       EGRESS_RELAY_URL; public HTTP only with
 #                                       EGRESS_ALLOW_PUBLIC_HTTP=1)
@@ -133,10 +133,15 @@ fi
 # not be up yet when selection starts.
 if curl -fsSL --noproxy '*' --retry 3 --retry-delay 2 --max-time 90 \
      "$EGRESS_RELAY_URL" -o "$EGRESS_STATE_DIR/relays.txt"; then
-  # Keep the curated head, then shuffle it below (R3149): source order no
-  # longer decides which relay each run probes first.
-  egress_append_relay_candidates "$EGRESS_STATE_DIR/relays.txt" "$EGRESS_CANDIDATES_FILE" 220
-  log "relay candidates: $(grep -c '^relay' "$EGRESS_CANDIDATES_FILE" || true) from $EGRESS_RELAY_URL"
+  # R3163 (operator: "全池均匀随机"): draw the relay sample uniformly from the
+  # full normalized pool instead of taking the curated head. The default is 220
+  # entries (EGRESS_RELAY_SAMPLE_SIZE=0 keeps the whole pool); mode=head restores
+  # the old head-first behavior for diagnosis. direct remains #1 (R2582).
+  relay_mode="${EGRESS_RELAY_SAMPLE_MODE:-full-random}"
+  relay_size="${EGRESS_RELAY_SAMPLE_SIZE:-220}"
+  relay_pool=$(egress_normalize_hostport "$EGRESS_STATE_DIR/relays.txt" | wc -l | tr -d ' ')
+  egress_append_relay_candidates "$EGRESS_STATE_DIR/relays.txt" "$EGRESS_CANDIDATES_FILE"
+  log "relay candidates: $(grep -c '^relay' "$EGRESS_CANDIDATES_FILE" || true) from $EGRESS_RELAY_URL (mode=$relay_mode, pool=$relay_pool, sample=$relay_size)"
 else
   log "relay source unavailable: $EGRESS_RELAY_URL"
 fi
@@ -173,11 +178,12 @@ fi
 awk -F'\t' '!seen[$1 FS $2]++' "$EGRESS_CANDIDATES_FILE" > "$EGRESS_CANDIDATES_FILE.tmp" \
   && mv "$EGRESS_CANDIDATES_FILE.tmp" "$EGRESS_CANDIDATES_FILE"
 # R3149 (operator: "修改出口候选队列为乱序"): randomize the relay tail so every
-# run starts its fallback scan at a different entry. direct remains #1 (R2582);
+# run starts its fallback scan at a different entry. R3163 draws that tail
+# uniformly from the full relay pool. direct remains #1 (R2582);
 # the fresh/used partition below is stable and keeps this shuffled order inside
 # each group.
 egress_shuffle_candidates_file "$EGRESS_CANDIDATES_FILE"
-log "candidates: $(wc -l < "$EGRESS_CANDIDATES_FILE") (relay tail shuffled; direct first)"
+log "candidates: $(wc -l < "$EGRESS_CANDIDATES_FILE") (relay tail sampled+shuffled; direct first)"
 
 # ---- order fresh candidates before recently used ones ---------------------
 # R2565 (operator priority): the old code promoted the previous run's relay to

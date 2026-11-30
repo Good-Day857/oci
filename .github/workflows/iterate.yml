@@ -331,6 +331,12 @@ jobs:
           # a different order; direct stays #1 (R2582). Set the repo variable
           # EGRESS_CANDIDATE_SHUFFLE=0 to restore source order for diagnosis.
           EGRESS_CANDIDATE_SHUFFLE: ${{ vars.EGRESS_CANDIDATE_SHUFFLE || '1' }}
+          # R3163 (operator: "全池均匀随机"): draw the relay sample uniformly
+          # from the full normalized pool instead of the curated head. The
+          # default sample is 220 entries; 0 keeps the whole pool. Set
+          # EGRESS_RELAY_SAMPLE_MODE=head to restore head-first diagnosis.
+          EGRESS_RELAY_SAMPLE_MODE: ${{ vars.EGRESS_RELAY_SAMPLE_MODE || 'full-random' }}
+          EGRESS_RELAY_SAMPLE_SIZE: ${{ vars.EGRESS_RELAY_SAMPLE_SIZE || '220' }}
           EGRESS_PREFLIGHT_TIMEOUT: "20"
           # R2619 (operator: "预检 200 后真实回合 429"; "4k token 边界不可能"):
           # default is a zero-message path preflight. The free tier meters

@@ -35,6 +35,10 @@ grep -qF 'egress_shuffle_candidates_file "$EGRESS_CANDIDATES_FILE"' "$SEL"
 ck "select-proxy: 候选队列乱序已接入" $?
 grep -qF "EGRESS_CANDIDATE_SHUFFLE: \${{ vars.EGRESS_CANDIDATE_SHUFFLE || '1' }}" "$WF"
 ck "workflow: 候选队列乱序默认开启，可被仓库变量关闭" $?
+grep -qF "EGRESS_RELAY_SAMPLE_MODE: \${{ vars.EGRESS_RELAY_SAMPLE_MODE || 'full-random' }}" "$WF"
+ck "R3163: workflow 默认全池均匀抽样，可被仓库变量覆盖" $?
+grep -qF "EGRESS_RELAY_SAMPLE_SIZE: \${{ vars.EGRESS_RELAY_SAMPLE_SIZE || '220' }}" "$WF"
+ck "R3163: workflow 抽样数量默认 220，可被仓库变量覆盖" $?
 grep -qF 'done < "$EGRESS_CANDIDATES_FILE"' "$ROT"
 ck "egress-rotate: 热切换消费同一份 candidates.tsv" $?
 grep -qF 'egress-source.test.sh' "$WF"
@@ -70,7 +74,7 @@ TD=$(mktemp -d)
 trap 'rm -rf "$TD"' EXIT
 printf '1.2.3.4:443#TH\r\n5.6.7.8:8443#US\n1.2.3.4:443#TH\nbad-line\n  9.10.11.12:2053#CZ  \nnot-an-ip:443#XX\n' > "$TD/raw.txt"
 : > "$TD/candidates.tsv"
-HOME="$TD/home" EGRESS_STATE_DIR="$TD" bash -c \
+HOME="$TD/home" EGRESS_STATE_DIR="$TD" EGRESS_RELAY_SAMPLE_MODE=head bash -c \
   '. "$1"; egress_append_relay_candidates "$2" "$3" 220' _ "$LIB" "$TD/raw.txt" "$TD/candidates.tsv"
 ck "egress_append_relay_candidates: 可执行" $?
 expect=$(printf 'relay\t1.2.3.4:443\tproxy-list\nrelay\t5.6.7.8:8443\tproxy-list\nrelay\t9.10.11.12:2053\tproxy-list')
@@ -103,6 +107,55 @@ EGRESS_CANDIDATE_SHUFFLE=0 HOME="$TD/home" EGRESS_STATE_DIR="$TD_SH" \
   bash -c '. "$1"; egress_shuffle_candidates_file "$2"' _ "$LIB" "$TD_SH/candidates.tsv"
 cmp -s "$TD_SH/orig.tsv" "$TD_SH/candidates.tsv"
 ck "R3149: EGRESS_CANDIDATE_SHUFFLE=0 保留原顺序（诊断/夹具）" $?
+
+# R3163（运营者：「全池均匀随机」）：候选必须从**全量**归一化池里均匀抽，
+# 而不是只取列表头部。默认仍限 220 条以控制扫描预算；sample=0 保留全池，
+# mode=head 仅为诊断保留旧行为。固定 random-source 让断言可复现。
+TD_RAND="$TD/random"
+mkdir -p "$TD_RAND"
+{
+  for i in $(seq 1 300); do
+    printf '10.20.%s.%s:443#XX\n' "$((i / 256))" "$((i % 256))"
+  done
+} > "$TD_RAND/raw.txt"
+printf '0123456789%.0s' $(seq 1 1024) > "$TD_RAND/rand"
+pool_sorted=$(sed 's/#.*//' "$TD_RAND/raw.txt" | sort)
+head25_src=$(sed 's/#.*//' "$TD_RAND/raw.txt" | head -n 25)
+head25_sorted=$(printf '%s\n' "$head25_src" | sort)
+rand_run() {
+  local mode="$1" size="$2" out="$3"
+  : > "$out"
+  EGRESS_RELAY_SAMPLE_MODE="$mode" EGRESS_RELAY_SAMPLE_SIZE="$size" \
+    EGRESS_SHUFFLE_RANDOM_SOURCE="$TD_RAND/rand" HOME="$TD/home" EGRESS_STATE_DIR="$TD_RAND" \
+    bash -c '. "$1"; egress_append_relay_candidates "$2" "$3"' _ "$LIB" "$TD_RAND/raw.txt" "$out"
+}
+rand_run full-random 25 "$TD_RAND/sample25.tsv"
+[ "$(wc -l < "$TD_RAND/sample25.tsv")" -eq 25 ]
+ck "R3163: 全池抽样数量=25" $?
+[ "$(grep -c '^relay' "$TD_RAND/sample25.tsv")" -eq 25 ]
+ck "R3163: 抽样行格式仍为 relay<TAB>ip:port<TAB>source" $?
+[ "$(cut -f2 "$TD_RAND/sample25.tsv" | sort -u | wc -l)" -eq 25 ]
+ck "R3163: 抽样无重复" $?
+[ -z "$(comm -23 <(cut -f2 "$TD_RAND/sample25.tsv" | sort) <(printf '%s\n' "$pool_sorted"))" ]
+ck "R3163: 抽样全部来自全池" $?
+if command -v shuf >/dev/null 2>&1; then
+  [ "$(cut -f2 "$TD_RAND/sample25.tsv" | sort)" != "$head25_sorted" ]
+  ck "R3163: 抽样不是列表头部（shuf 固定随机源）" $?
+fi
+rand_run head 25 "$TD_RAND/head25.tsv"
+[ "$(cut -f2 "$TD_RAND/head25.tsv")" = "$head25_src" ]
+ck "R3163: mode=head 保留旧头部行为（诊断）" $?
+rand_run full-random 0 "$TD_RAND/all.tsv"
+[ "$(wc -l < "$TD_RAND/all.tsv")" -eq 300 ]
+ck "R3163: sample=0 保留全池 300 条" $?
+[ "$(cut -f2 "$TD_RAND/all.tsv" | sort)" = "$pool_sorted" ]
+ck "R3163: sample=0 全池集合不丢不重" $?
+: > "$TD_RAND/default.tsv"
+env -u EGRESS_RELAY_SAMPLE_MODE EGRESS_RELAY_SAMPLE_SIZE=25 \
+  EGRESS_SHUFFLE_RANDOM_SOURCE="$TD_RAND/rand" HOME="$TD/home" EGRESS_STATE_DIR="$TD_RAND" \
+  bash -c '. "$1"; egress_append_relay_candidates "$2" "$3"' _ "$LIB" "$TD_RAND/raw.txt" "$TD_RAND/default.tsv"
+[ "$(cut -f2 "$TD_RAND/default.tsv" | sort)" != "$head25_sorted" ]
+ck "R3163: 未设置 mode 时默认全池抽样" $?
 
 # R3154（运营者：「黑名单是基于出口的吗？ipv6的黑名单要使用/24？」）：
 # 失败单位是观测出口，而不是恰好到达它的 relay entry：多个 relay 可共用一个
