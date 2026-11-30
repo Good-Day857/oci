@@ -177,6 +177,10 @@ while IFS= read -r sid; do
     # R2797: distinguish "explicitly synthetic" (false) from legacy evidence
     # that predates R2795 and has no userInitiated field at all.
     EV_USER_KNOWN=$(printf '%s' "$EV" | jq -r 'has("userInitiated")' 2>/dev/null || echo false)
+    # R3142: the plugin writes continuation on every fresh evidence entry. An
+    # explicit false is authoritative (a healthy turn started a new quota
+    # sequence); only legacy evidence without the field may inherit PREV.
+    EV_CONT_KNOWN=$(printf '%s' "$EV" | jq -r 'has("continuation")' 2>/dev/null || echo false)
     # R2914: the same session produced a healthy turn after its latest 429 ->
     # the quota sequence is over for it; never spend a switch on it.
     EV_HEALTHY=$(printf '%s' "$EV" | jq -r '.healthyAt // 0' 2>/dev/null || echo 0)
@@ -189,7 +193,7 @@ while IFS= read -r sid; do
       [ -n "$UPDATED" ] && NEW="$UPDATED"
       echo "rollover: skip $(redact_sid "$sid") (healthy turn after its latest 429; no switch needed)" >&2
     else
-      UPDATED=$(printf '%s' "$NEW" | jq -c --argjson prev "$PREV" --arg sid "$sid" --argjson first "$EV_FIRST" --argjson last "$EV_LAST" --argjson evstreak "$EV_STREAK" --argjson user "$EV_USER" --argjson cont "$EV_CONT" --argjson known "$EV_USER_KNOWN" --arg run "$RUN" '
+      UPDATED=$(printf '%s' "$NEW" | jq -c --argjson prev "$PREV" --arg sid "$sid" --argjson first "$EV_FIRST" --argjson last "$EV_LAST" --argjson evstreak "$EV_STREAK" --argjson user "$EV_USER" --argjson cont "$EV_CONT" --argjson known "$EV_USER_KNOWN" --argjson contknown "$EV_CONT_KNOWN" --arg run "$RUN" '
         (($prev.sessions // {})[$sid] // {}) as $p
         | .sessions[$sid] = {
             # R2915: the plugin records the authoritative consecutive count, so
@@ -204,8 +208,13 @@ while IFS= read -r sid; do
             streakKnown: ($evstreak > 0 or ($p.streakKnown // false)),
             first429At: ([ ($p.first429At // 0), $first ] | map(select(. > 0)) | min // 0),
             last429At: ([ ($p.last429At // 0), $last ] | map(select(. > 0)) | max // 0),
-            userInitiated: (($p.userInitiated // false) or $user),
-            continuation: (($p.continuation // false) or $cont),
+            # R3142: fresh evidence with explicit identity fields is the
+            # authority. R3112 resets userInitiated/continuation when a healthy
+            # turn ends the previous quota sequence; OR-ing PREV here resurrected
+            # the old sequence and let a synthetic 429 bypass /loop stop. Keep
+            # the OR only for legacy evidence that predates these fields.
+            userInitiated: (if $known then $user else (($p.userInitiated // false) or $user) end),
+            continuation: (if $contknown then $cont else (($p.continuation // false) or $cont) end),
             userInitiatedKnown: (($p.userInitiatedKnown // false) or $known),
             deferred: (($p.deferred // false) == true),
             deferredAt: ($p.deferredAt // 0),
@@ -249,8 +258,11 @@ if [ "$PREV" != "{}" ] && [ "$EVID_JSON" != "{}" ]; then
               streak: ([($p.streak // 1), 1] | max),
               first429At: ([($p.first429At // 0), $first] | map(select(. > 0)) | min // 0),
               last429At: ([($p.last429At // 0), $last] | map(select(. > 0)) | max // 0),
-              userInitiated: (($p.userInitiated // false) or ($e.userInitiated == true)),
-              continuation: (($p.continuation // false) or ($e.continuation == true)),
+              # R3142: a deferred candidate can outlive the sequence that made
+              # it deferred. If the evidence carries explicit identity fields,
+              # trust the (possibly reset) evidence instead of OR-ing PREV.
+              userInitiated: (if ($e | has("userInitiated")) then ($e.userInitiated == true) else (($p.userInitiated // false) or ($e.userInitiated == true)) end),
+              continuation: (if ($e | has("continuation")) then ($e.continuation == true) else (($p.continuation // false) or ($e.continuation == true)) end),
               userInitiatedKnown: (($p.userInitiatedKnown // false) or ($e | has("userInitiated"))),
               deferred: true,
               deferredAt: ($p.deferredAt // $now),
