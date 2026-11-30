@@ -280,6 +280,13 @@ while [ "$i" -lt "${#KIND[@]}" ] && [ -z "$SELECTED_KIND" ]; do
       log "skip blacklisted $key"
       continue
     fi
+    # R3154: another candidate that exits through direct's runner IP may have
+    # blacklisted the exit itself. The entry key above cannot see that.
+    if [ "$kind" = "direct" ] && [ "${DIRECT_IP:-unknown}" != "unknown" ] \
+       && egress_bl_has_egress "$DIRECT_IP"; then
+      log "skip direct (exit $DIRECT_IP is blacklisted)"
+      continue
+    fi
     pf="$EGRESS_STATE_DIR/preflight.$$.$idx"
     meta="$pf.meta"
     rm -f "$pf" "$meta"
@@ -365,6 +372,14 @@ while [ "$i" -lt "${#KIND[@]}" ] && [ -z "$SELECTED_KIND" ]; do
           fi
           stable_egress=$(cat "$EGRESS_STATE_DIR/stable-select.$$")
           rm -f "$EGRESS_STATE_DIR/stable-select.$$"
+        fi
+        # R3154 (operator: "黑名单是基于出口的吗？"): the entry key check above
+        # runs before the probe and cannot see an exit shared with another relay
+        # or reused under a rotating entry. Now that the stable exit is known,
+        # apply the exit key before spending more probes on this candidate.
+        if [ -n "$stable_egress" ] && egress_bl_has_egress "$stable_egress"; then
+          log "candidate $kind $target preflight 200 but egress=$stable_egress is blacklisted (exit-scoped); skipping"
+          continue
         fi
         # R2565: a different relay can share the same exhausted egress IP. Only
         # a fresh candidate is rejected here; after all fresh candidates fail,

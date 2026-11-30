@@ -119,7 +119,12 @@ unstable_block_add() { unstable_blocked "$1" || printf '%s\n' "$1" >> "$UNSTABLE
 CUR_EGRESS=$(jq -r '.egress_ip // empty' "$EGRESS_STATE_FILE" 2>/dev/null || true)
 if [ "$REASON" = "quota" ]; then
   quota_block_add "$CUR_KEY"
-  echo "rotate: quota is anonymous/IP-scoped; skipping $CUR_KEY for the rest of this run (run-scoped, not persistent)"
+  # R3154: quota is scoped to the exit, not to the relay entry. Also block the
+  # normalized exit key for this run so another relay reaching the same IP (or
+  # IPv6 /24) is not probed and billed as if it were fresh.
+  _cur_ek=$(egress_bl_egress_key "$CUR_EGRESS" 2>/dev/null || true)
+  [ -n "$_cur_ek" ] && quota_block_add "$_cur_ek"
+  echo "rotate: quota is anonymous/IP-scoped; skipping $CUR_KEY${_cur_ek:+ and exit $_cur_ek} for the rest of this run (run-scoped, not persistent)"
 elif [ "$REASON" = "manual" ]; then
   echo "rotate: manual switch; current $CUR_KEY stays eligible (no blacklist)"
 else
@@ -168,6 +173,23 @@ while IFS=$'\t' read -r kind target source; do
   if egress_bl_has "$key"; then
     echo "rotate: skip blacklisted $key"
     continue
+  fi
+  # R3154: direct's exit is known before the probe. Another candidate may have
+  # blacklisted that IP (or its IPv6 prefix), and the run-scoped quota list may
+  # already contain it. Relays get the same check after their probe.
+  if [ "$kind" = "direct" ] && [ "$DIRECT_IP" != "unknown" ]; then
+    if egress_bl_has_egress "$DIRECT_IP"; then
+      echo "rotate: skip direct (exit $DIRECT_IP is blacklisted)"
+      continue
+    fi
+    if [ "$REASON" = "quota" ]; then
+      _ek=$(egress_bl_egress_key "$DIRECT_IP" 2>/dev/null || true)
+      if [ -n "$_ek" ] && quota_blocked "$_ek"; then
+        echo "rotate: skip direct (exit $_ek quota-limited this run)"
+        skipped_quota=$((skipped_quota + 1))
+        continue
+      fi
+    fi
   fi
   tries=$((tries + 1))
   # R3091: MAX_TRIES=0 means unlimited (same convention as select-proxy.sh).
@@ -221,6 +243,22 @@ while IFS=$'\t' read -r kind target source; do
       fi
       stable_egress=$(cat "$EGRESS_STATE_DIR/stable-rotate.$$")
       rm -f "$EGRESS_STATE_DIR/stable-rotate.$$"
+    fi
+    # R3154: apply the exit-scoped blacklist before committing the switch.
+    # Covers a relay whose entry key is clean but whose observed exit (or IPv6
+    # prefix) was blacklisted through another candidate.
+    if [ -n "$stable_egress" ] && egress_bl_has_egress "$stable_egress"; then
+      echo "rotate: candidate $kind $target exits via blacklisted egress=$stable_egress; skipping"
+      other_fails=$((other_fails + 1))
+      continue
+    fi
+    if [ "$REASON" = "quota" ] && [ -n "$stable_egress" ]; then
+      _ek=$(egress_bl_egress_key "$stable_egress" 2>/dev/null || true)
+      if [ -n "$_ek" ] && quota_blocked "$_ek"; then
+        echo "rotate: candidate $kind $target exits via quota-limited egress=$_ek; skipping (already tried this run)"
+        skipped_quota=$((skipped_quota + 1))
+        continue
+      fi
     fi
     if ! egress_write_upstream "$up"; then
       echo "rotate: failed to write $EGRESS_UPSTREAM_FILE; keeping $CUR_UP"

@@ -2,9 +2,11 @@
 # Shared state for the egress switcher.
 #
 # The blacklist is intentionally under $HOME/.config/opencode so the whole-$HOME
-# snapshot carries it across runs. It is keyed by the candidate (entry ip:port),
-# because that is what the preflight can address; the observed egress IP is
-# stored alongside for diagnostics.
+# snapshot carries it across runs. It keeps two keys (R3154): the candidate
+# entry (ip:port) for the cheap pre-probe skip, and the observed exit (IPv4
+# exact, IPv6 prefix) once a probe has revealed it. Several relays can share one
+# exit, and a relay can rotate the exit behind an unchanged entry, so the entry
+# key alone cannot express "this IP already failed".
 set -uo pipefail
 # R2956/R2974（D8）：桥的 relaySourceDir() 对 HOME 做 trim 且纯空白回退 /root；
 # 这里必须解析到同一个目录，否则（例如 HOME="   "）桥写 A、selector 读 B，
@@ -25,6 +27,11 @@ EGRESS_DIRECT_BLOCK="${EGRESS_DIRECT_BLOCK:-$HOME/.config/opencode/egress-direct
 # candidates are skipped for 6h so a new run does not immediately re-probe the
 # same exhausted egress. Set EGRESS_BLACKLIST_ENABLED=0 only for diagnostics.
 EGRESS_BLACKLIST_ENABLED="${EGRESS_BLACKLIST_ENABLED:-1}"
+# R3154 (operator: "ipv6的黑名单要使用/24？"): IPv6 exit keys are normalized to
+# a prefix, not the full /128. The default /24 is deliberately broad (it covers
+# 256 /32s); set EGRESS_BLACKLIST_IPV6_PREFIX=64 to ban only one subscriber
+# subnet. This only affects the exit key; candidate-entry keys stay exact.
+EGRESS_BLACKLIST_IPV6_PREFIX="${EGRESS_BLACKLIST_IPV6_PREFIX:-24}"
 EGRESS_UPSTREAM_FILE="$EGRESS_STATE_DIR/upstream"
 EGRESS_EPOCH_FILE="$EGRESS_STATE_DIR/epoch"
 EGRESS_CANDIDATES_FILE="$EGRESS_STATE_DIR/candidates.tsv"
@@ -305,19 +312,85 @@ egress_bl_has() {
     '(.entries[$k].until // 0) > $now' "$EGRESS_BLACKLIST" >/dev/null 2>&1
 }
 
+# egress_bl_egress_key <observed-egress-ip>
+# Normalize an observed exit into the key used for exit-scoped blacklisting:
+# IPv4 stays exact; IPv6 is reduced to EGRESS_BLACKLIST_IPV6_PREFIX (default
+# /24) so a provider that rotates the low bits of one allocation cannot keep
+# returning fresh-looking exits from the same banned range.
+egress_bl_egress_key() {
+  local ip="$1" prefix="${EGRESS_BLACKLIST_IPV6_PREFIX:-24}"
+  [ -n "$ip" ] && [ "$ip" != "unknown" ] || return 1
+  ip="${ip#[}"; ip="${ip%]}"; ip="${ip%%\%*}"
+  case "$ip" in
+    *:*) ;;
+    *.*) printf '%s\n' "$ip"; return 0 ;;
+    *) return 1 ;;
+  esac
+  case "$prefix" in ''|*[!0-9]*) prefix=24 ;; esac
+  [ "$prefix" -ge 1 ] 2>/dev/null && [ "$prefix" -le 128 ] 2>/dev/null || prefix=24
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c '
+import ipaddress, sys
+try:
+    addr = ipaddress.ip_address(sys.argv[1])
+    if addr.version == 6 and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    if addr.version == 4:
+        print(addr)
+    else:
+        print(ipaddress.ip_network("%s/%s" % (addr, sys.argv[2]), strict=False))
+except Exception:
+    sys.exit(1)
+' "$ip" "$prefix"
+  else
+    # No prefix calculator available: keeping the exact exit is still better
+    # than not checking the exit at all, but it loses the /24 aggregation.
+    printf '%s\n' "$ip"
+  fi
+}
+
+# egress_bl_has_egress <observed-egress-ip>
+egress_bl_has_egress() {
+  local key
+  key=$(egress_bl_egress_key "$1" 2>/dev/null) || return 1
+  [ -n "$key" ] || return 1
+  egress_bl_has "$key"
+}
+
+# egress_bl_reason_is_exit_scoped <reason>
+# Only failures that belong to the exit identity are safe to ban for every
+# candidate that reaches the same IP. A transport/probe failure belongs to the
+# relay entry, not to the IP it happened to hit; banning the exit there could
+# remove unrelated healthy relays.
+egress_bl_reason_is_exit_scoped() {
+  case "$1" in
+    *quota*|*429*|*body_error*|*provider-auth*|*http_403*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 # egress_bl_add <key> <egress> <reason> <ttl-seconds>
+# Always records the candidate key. Exit-scoped reasons also record the
+# normalized exit key in the same atomic update, so another relay (or another
+# address inside the same IPv6 prefix) is skipped after its probe.
 egress_bl_add() {
-  local key="$1" egress="$2" reason="$3" ttl="${4:-21600}" until at tmp
+  local key="$1" egress="$2" reason="$3" ttl="${4:-21600}" until at tmp ekey=""
   [ "$EGRESS_BLACKLIST_ENABLED" = "1" ] || return 0
   until=$(( $(egress_now) + ttl ))
   at=$(egress_iso)
+  if egress_bl_reason_is_exit_scoped "$reason"; then
+    ekey=$(egress_bl_egress_key "$egress" 2>/dev/null || true)
+  fi
   tmp=$(mktemp "${EGRESS_BLACKLIST}.XXXXXX") || return 1
-  if jq --arg k "$key" --arg e "$egress" --arg r "$reason" \
+  if jq --arg k "$key" --arg ek "$ekey" --arg e "$egress" --arg r "$reason" \
         --argjson u "$until" --arg at "$at" \
-        '.entries[$k] = ((.entries[$k] // {}) + {
+        'def bump($x): .entries[$x] = ((.entries[$x] // {}) + {
            egress:$e, reason:$r, until:$u, at:$at,
-           strikes:(((.entries[$k].strikes // 0) + 1))
-         })' "$EGRESS_BLACKLIST" > "$tmp" 2>/dev/null; then
+           strikes:(((.entries[$x].strikes // 0) + 1))
+         });
+         bump($k)
+         | if $ek != "" and $ek != $k then bump($ek) else . end' \
+        "$EGRESS_BLACKLIST" > "$tmp" 2>/dev/null; then
     mv "$tmp" "$EGRESS_BLACKLIST"
     chmod 600 "$EGRESS_BLACKLIST" 2>/dev/null || true
   else

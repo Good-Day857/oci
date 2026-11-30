@@ -320,6 +320,11 @@ jobs:
           # menu preference (/proxy source) can win over it.
           EGRESS_RELAY_URL: ${{ vars.EGRESS_RELAY_URL || '' }}
           EGRESS_BLACKLIST_ENABLED: "1"
+          # R3154 (operator: "ipv6的黑名单要使用/24？"): exit-scoped blacklist
+          # keys IPv6 by /24. That is deliberately wide; set the repo variable
+          # to 64 to ban only one subscriber subnet. The library default is 24,
+          # but pass it explicitly so both the selector and hot switch agree.
+          EGRESS_BLACKLIST_IPV6_PREFIX: ${{ vars.EGRESS_BLACKLIST_IPV6_PREFIX || '24' }}
           EGRESS_SELECT_MAX: "0"
           EGRESS_SELECT_BUDGET: "0"
           # R3149: shuffle the relay tail of candidates.tsv so every run probes
@@ -365,6 +370,9 @@ jobs:
           # 1800s is the recovery default; a non-zero manual budget still wins.
           BUDGET_SECONDS: ${{ github.event.inputs.recovery == 'true' && (github.event.inputs.budget_seconds != '0' && github.event.inputs.budget_seconds || '1800') || inputs.budget_seconds }}
           EGRESS_BLACKLIST_ENABLED: "1"
+          # R3154: same exit-scoped IPv6 prefix as the selection step, so a
+          # hot switch does not bypass an exit the selector would have refused.
+          EGRESS_BLACKLIST_IPV6_PREFIX: ${{ vars.EGRESS_BLACKLIST_IPV6_PREFIX || '24' }}
           EGRESS_PREFLIGHT_TIMEOUT: "20"
           # R2884/R3076: initial selection may use the zero-message path probe
           # (the first real turn is the quota test), but a hot switch must prove

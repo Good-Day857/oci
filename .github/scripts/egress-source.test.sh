@@ -104,6 +104,71 @@ EGRESS_CANDIDATE_SHUFFLE=0 HOME="$TD/home" EGRESS_STATE_DIR="$TD_SH" \
 cmp -s "$TD_SH/orig.tsv" "$TD_SH/candidates.tsv"
 ck "R3149: EGRESS_CANDIDATE_SHUFFLE=0 保留原顺序（诊断/夹具）" $?
 
+# R3154（运营者：「黑名单是基于出口的吗？ipv6的黑名单要使用/24？」）：
+# 失败单位是观测出口，而不是恰好到达它的 relay entry：多个 relay 可共用一个
+# 出口，轮换型 relay 的 entry 不变而出口会变。保留 entry 键做预检前快速跳过，
+# 同时在出口已知后检查出口键；IPv6 出口按 /24 归一（可用仓库变量收窄）。
+grep -qF 'EGRESS_TRACE_URL="${EGRESS_TRACE_URL:-https://opencode.ai/cdn-cgi/trace}"' "$LIB"
+ck "R3154: 出口探测使用 opencode.ai 的 Cloudflare trace 端点" $?
+grep -qF 'egress_bl_has_egress "$stable_egress"' "$SEL"
+ck "R3154: 初始选择按观测出口检查黑名单" $?
+grep -qF 'egress_bl_has_egress "$stable_egress"' "$ROT"
+ck "R3154: 热切换按观测出口检查黑名单" $?
+grep -qF 'EGRESS_BLACKLIST_IPV6_PREFIX:-24' "$LIB"
+ck "R3154: IPv6 出口黑名单默认 /24" $?
+grep -qF "EGRESS_BLACKLIST_IPV6_PREFIX: \${{ vars.EGRESS_BLACKLIST_IPV6_PREFIX || '24' }}" "$WF"
+ck "R3154: 仓库变量可覆盖 IPv6 黑名单前缀" $?
+
+TD_BL="$TD/blacklist"
+mkdir -p "$TD_BL" "$TD/blhome"
+bl_run() {
+  HOME="$TD/blhome" EGRESS_STATE_DIR="$TD_BL" EGRESS_BLACKLIST="$TD_BL/egress-blacklist.json" \
+    bash -c '. "$1"; shift; "$@"' _ "$LIB" "$@"
+}
+bl_run_prefix() {
+  local prefix="$1"; shift
+  HOME="$TD/blhome" EGRESS_STATE_DIR="$TD_BL" EGRESS_BLACKLIST="$TD_BL/egress-blacklist.json" \
+    EGRESS_BLACKLIST_IPV6_PREFIX="$prefix" \
+    bash -c '. "$1"; shift; "$@"' _ "$LIB" "$@"
+}
+bl_run egress_bl_init
+ck "R3154: 测试黑名单初始化" $?
+bl_run egress_bl_add "relay:198.51.100.10:443" "203.0.113.9" "quota" 3600
+ck "R3154: 记录 quota 失败" $?
+bl_run egress_bl_has "relay:198.51.100.10:443"
+ck "R3154: 原 entry 键仍保留（预检前快速跳过）" $?
+bl_run egress_bl_has "203.0.113.9"
+ck "R3154: IPv4 出口键确实落盘" $?
+bl_run egress_bl_has_egress "203.0.113.9"
+ck "R3154: 另一个 relay 到达同一 IPv4 出口会被命中" $?
+if bl_run egress_bl_has_egress "203.0.113.10"; then
+  ck "R3154: 不同 IPv4 出口不误伤" 1
+else
+  ck "R3154: 不同 IPv4 出口不误伤" 0
+fi
+bl_run egress_bl_add "relay:198.51.100.11:443" "2607:f130:0:140::bd1:9abf" "quota" 3600
+bl_run egress_bl_has "2607:f100::/24"
+ck "R3154: IPv6 出口键按 /24 落盘" $?
+bl_run egress_bl_has_egress "2607:f130:0:196:216:3eff:fe00:1"
+ck "R3154: 同一 /24 内的另一个 IPv6 出口被命中" $?
+if bl_run egress_bl_has_egress "2607:f200::1"; then
+  ck "R3154: 不同 IPv6 /24 不误伤" 1
+else
+  ck "R3154: 不同 IPv6 /24 不误伤" 0
+fi
+[ "$(bl_run_prefix 64 egress_bl_egress_key '2607:f130:0:140::bd1:9abf')" = "2607:f130:0:140::/64" ]
+ck "R3154: EGRESS_BLACKLIST_IPV6_PREFIX 可收窄到 /64" $?
+[ "$(bl_run egress_bl_egress_key '::ffff:203.0.113.9')" = "203.0.113.9" ]
+ck "R3154: IPv4-mapped IPv6 归一到 IPv4" $?
+bl_run egress_bl_add "relay:198.51.100.12:443" "198.18.0.9" "transport" 60
+if bl_run egress_bl_has_egress "198.18.0.9"; then
+  ck "R3154: transport 失败不按出口误伤其它 relay" 1
+else
+  ck "R3154: transport 失败不按出口误伤其它 relay" 0
+fi
+bl_run egress_bl_has "relay:198.51.100.12:443"
+ck "R3154: 条目级 transport 失败仍按 entry 记账" $?
+
 # 3) R2897: the shell must use the SAME priority as the bridge's
 #    effectiveRelaySource(): menu preference > repo variable > default.
 #    A mismatch here would make the TG command look like it worked while the
